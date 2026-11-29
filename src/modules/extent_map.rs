@@ -19,6 +19,11 @@ pub const EXTENT_MAP_TTL_SECONDS: u32 = 300;
 pub const EXTENT_MAP_VERSION_TTL_SECONDS: u32 = 3600;
 pub const EXTENT_MAP_NEGATIVE_TTL_SECONDS: u64 = 60;
 pub const MAX_ADDRESSABLE_EXTENT_BYTES: u64 = (u32::MAX as u64) + 1;
+/// 请求热路径上单次 manifest 探测的总时限。
+///
+/// 冷启动或节点刚失联时，一次探测若沿用后台普查的 15s 时限，会直接撞爆上游 CDN 的 524 超时。
+/// 热路径宁可快速判负，把重试留给调用方。
+const EXTENT_MAP_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const RAW_MANIFEST_L1_TTL_SECONDS: u64 = 60;
 const RAW_MANIFEST_L1_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const EXTENT_MAP_L1_PRUNE_THRESHOLD: usize = 1024;
@@ -679,11 +684,12 @@ impl ExtentMapCache {
                 Ok(Some(raw))
             } else {
                 let probe = server_impl
-                    .fetch_small_file(
+                    .fetch_small_file_with_timeout(
                         server_config,
                         &spec.manifest_path,
                         Some(data_store),
                         EXTENT_MAP_MAX_BYTES,
+                        EXTENT_MAP_PROBE_TIMEOUT,
                     )
                     .await;
                 if probe.is_alive
@@ -757,11 +763,12 @@ impl ExtentMapCache {
                 Ok(cached)
             } else {
                 let probe = server_impl
-                    .fetch_small_file(
+                    .fetch_small_file_with_timeout(
                         server_config,
                         &spec.manifest_path,
                         Some(data_store),
                         EXTENT_MAP_MAX_BYTES,
+                        EXTENT_MAP_PROBE_TIMEOUT,
                     )
                     .await;
 
