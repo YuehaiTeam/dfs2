@@ -382,6 +382,9 @@ impl ServerImpl {
         if let Some(redis_store) = redis
             && let Ok(Some(cached_health)) = redis_store.get_health_info(server_id, path).await
         {
+            if !cached_health.is_alive {
+                return false;
+            }
             if server_config.h3_only {
                 let policy = server_config
                     .cert_hash_policy()

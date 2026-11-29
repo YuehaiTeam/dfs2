@@ -881,16 +881,6 @@ impl ExtentMapCache {
             }
         };
 
-        if server_config.h3_only {
-            let policy = server_config
-                .cert_hash_policy()
-                .unwrap_or(CertHashPolicy::ValidCert);
-            if matches!(policy, CertHashPolicy::Trust) && cached_health.observed_cert_hash.is_none()
-            {
-                return None;
-            }
-        }
-
         if !cached_health.is_alive {
             let now = chrono::Utc::now().timestamp() as u64;
             if cached_health.last_check == 0
@@ -899,6 +889,16 @@ impl ExtentMapCache {
                 return Some(None);
             }
             return None;
+        }
+
+        if server_config.h3_only {
+            let policy = server_config
+                .cert_hash_policy()
+                .unwrap_or(CertHashPolicy::ValidCert);
+            if matches!(policy, CertHashPolicy::Trust) && cached_health.observed_cert_hash.is_none()
+            {
+                return None;
+            }
         }
 
         let health_stamp: ServerHealthStamp = (
