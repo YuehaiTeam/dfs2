@@ -323,6 +323,11 @@ pub struct ServerConfig {
     pub ssh_auth_mode: Option<String>,
 }
 impl ServerConfig {
+    /// 节点级健康检查路径：后台普查按此路径探测并把结论写进健康缓存。
+    pub fn node_health_path(&self) -> Option<&str> {
+        self.health_check_path.as_deref()
+    }
+
     /// Whether this server uses QUIC-based transport that requires cert_hash support.
     fn needs_cert_hash(&self) -> bool {
         self.h3_only || self.r#type == "dfs_webtransport"

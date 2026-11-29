@@ -21,6 +21,12 @@ pub mod s3;
 /// 而普查一轮要跨节点乘路径地探测多次。设总时限使单次探测的最坏耗时有明确上界。
 const VERSION_FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 单次连通性探测（[`ServerImpl::probe_liveness`]）的总时限。
+///
+/// 底层客户端允许 10s 建连、60s 读，而热路径把一次探测的结果当作节点可用判据；耗到客户端的
+/// 读超时等于把上游请求一起拖死。取一个明显短于这些分段超时、又够覆盖正常往返的值。
+const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// 健康检查结果，包含存活状态和文件大小信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthInfo {
@@ -382,6 +388,9 @@ impl ServerImpl {
         if let Some(redis_store) = redis
             && let Ok(Some(cached_health)) = redis_store.get_health_info(server_id, path).await
         {
+            if !cached_health.is_alive {
+                return false;
+            }
             if server_config.h3_only {
                 let policy = server_config
                     .cert_hash_policy()
@@ -408,7 +417,36 @@ impl ServerImpl {
     }
 
     /// 实测连通性，不读不写健康缓存。`redis` 只给需要存储才能签 URL 的后端。
+    ///
+    /// 整次探测受 [`KEEPALIVE_PROBE_TIMEOUT`] 约束：热路径等不起客户端的分段超时。
     pub async fn probe_liveness(
+        &self,
+        server_id: &str,
+        server_config: &ServerConfig,
+        path: &str,
+        redis: Option<&DataStore>,
+    ) -> HealthInfo {
+        match tokio::time::timeout(
+            KEEPALIVE_PROBE_TIMEOUT,
+            self.probe_liveness_inner(server_id, server_config, path, redis),
+        )
+        .await
+        {
+            Ok(info) => info,
+            Err(_) => {
+                warn!(
+                    "Keepalive probe exceeded {}s for server {} path {}",
+                    KEEPALIVE_PROBE_TIMEOUT.as_secs(),
+                    server_id,
+                    path
+                );
+                HealthInfo::connectivity(false, None)
+            }
+        }
+    }
+
+    /// [`Self::probe_liveness`] 的实测主体，自身不设总时限。
+    async fn probe_liveness_inner(
         &self,
         server_id: &str,
         server_config: &ServerConfig,
@@ -585,6 +623,28 @@ impl ServerImpl {
         redis: Option<&crate::modules::storage::data_store::DataStore>,
         max_bytes: u64,
     ) -> FileProbe {
+        self.fetch_small_file_with_timeout(
+            server_config,
+            path,
+            redis,
+            max_bytes,
+            VERSION_FILE_PROBE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::fetch_small_file`] 的带时限变体。
+    ///
+    /// 请求热路径要赶在上游反向代理超时之前给出结论，只能给单次探测一个远短于后台普查的时限；
+    /// 后台普查则按 [`VERSION_FILE_PROBE_TIMEOUT`] 等到客户端分段超时为止。
+    pub async fn fetch_small_file_with_timeout(
+        &self,
+        server_config: &ServerConfig,
+        path: &str,
+        redis: Option<&crate::modules::storage::data_store::DataStore>,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> FileProbe {
         let check_url = match self.url(path, None, None, redis).await {
             Ok(url) => url,
             Err(e) => {
@@ -602,7 +662,7 @@ impl ServerImpl {
         };
 
         let (is_alive, file_size, observed_cert_hash, body) = match tokio::time::timeout(
-            VERSION_FILE_PROBE_TIMEOUT,
+            timeout,
             execute_full_probe(&check_url, server_config, max_bytes),
         )
         .await
@@ -611,7 +671,7 @@ impl ServerImpl {
             Err(_) => {
                 warn!(
                     "Version-file probe exceeded {}s for URL {}",
-                    VERSION_FILE_PROBE_TIMEOUT.as_secs(),
+                    timeout.as_secs(),
                     check_url
                 );
                 (false, None, None, None)
