@@ -170,7 +170,7 @@ pub async fn fetch_file_range(
     let request_file_size = ranges.as_ref().map(|ranges| {
         ranges
             .iter()
-            .map(|(start, end)| (end - start + 1) as u64)
+            .map(|(start, end)| u64::from(*end).saturating_sub(u64::from(*start)) + 1)
             .sum()
     });
 
@@ -188,6 +188,7 @@ pub async fn fetch_file_range(
 
     let options = FlowOptions {
         cdn_full_range: false, // Kachina解析不使用全范围模式
+        raw_manifest: false,
     };
 
     // 执行Flow获取URL
@@ -201,26 +202,34 @@ pub async fn fetch_file_range(
             None,
         )
         .await?;
-    let cdn_url = flow_result.url;
+    let (request_url, frag_directive) =
+        crate::modules::extent_map::strip_range_fragment(&flow_result.url);
 
-    // 构建 Range 头部
-    let range_header = if let Some(ranges) = &ranges {
-        if ranges.len() == 1 {
-            format!("bytes={}-{}", ranges[0].0, ranges[0].1)
-        } else {
-            let range_parts: Vec<String> = ranges
-                .iter()
-                .map(|(start, end)| format!("{start}-{end}"))
-                .collect();
-            format!("bytes={}", range_parts.join(","))
+    let (range_header, single_range) = match frag_directive {
+        Some(None) => (String::new(), None),
+        Some(Some((ps, pe))) => (format!("bytes={ps}-{pe}"), Some((ps, pe))),
+        None => {
+            if let Some(ranges) = &ranges {
+                if ranges.len() == 1 {
+                    (
+                        format!("bytes={}-{}", ranges[0].0, ranges[0].1),
+                        Some(ranges[0]),
+                    )
+                } else {
+                    let range_parts: Vec<String> = ranges
+                        .iter()
+                        .map(|(start, end)| format!("{start}-{end}"))
+                        .collect();
+                    (format!("bytes={}", range_parts.join(",")), None)
+                }
+            } else {
+                (String::new(), None)
+            }
         }
-    } else {
-        // 如果没有指定范围，则获取整个文件
-        "".to_string()
     };
 
     // 使用全局 HTTP 客户端下载文件
-    let mut request = FETCH_CLIENT.get(&cdn_url);
+    let mut request = FETCH_CLIENT.get(&request_url);
 
     if !range_header.is_empty() {
         request = request.header("Range", &range_header);
@@ -233,21 +242,228 @@ pub async fn fetch_file_range(
         }),
     }?;
 
-    if !response.status().is_success()
-        && response.status() != axum::http::StatusCode::PARTIAL_CONTENT
-        && response.status() != axum::http::StatusCode::RANGE_NOT_SATISFIABLE
-    {
+    let status = response.status();
+    if status == axum::http::StatusCode::RANGE_NOT_SATISFIABLE {
+        if ranges.as_deref() == Some(&[(0, 255)])
+            && unsatisfiable_total_len(response.headers()).is_some_and(|total| total < 256)
+        {
+            return Ok(Bytes::new());
+        }
         return Err(DfsError::NetworkError {
-            reason: format!("{}: {}", E_READ_RESPONSE_FAILED, response.status()),
+            reason: format!("{E_READ_RESPONSE_FAILED}: {status}"),
+        });
+    }
+    if !status.is_success() {
+        return Err(DfsError::NetworkError {
+            reason: format!("{E_READ_RESPONSE_FAILED}: {status}"),
         });
     }
 
-    match response.bytes().await {
-        Ok(bytes) => Ok(bytes),
-        Err(e) => Err(DfsError::NetworkError {
-            reason: e.to_string(),
-        }),
+    let bytes = response.bytes().await.map_err(|e| DfsError::NetworkError {
+        reason: e.to_string(),
+    })?;
+
+    if status == axum::http::StatusCode::OK
+        && let Some((start, end)) = single_range
+    {
+        let s = start as usize;
+        let e = end as usize;
+        if s < bytes.len() {
+            return Ok(bytes.slice(s..bytes.len().min(e.saturating_add(1))));
+        }
+        if start > 0 {
+            return Err(DfsError::NetworkError {
+                reason: format!(
+                    "{E_READ_RESPONSE_FAILED}: 200 response shorter than range start {start}"
+                ),
+            });
+        }
     }
+
+    Ok(bytes)
+}
+
+fn unsatisfiable_total_len(headers: &axum::http::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(axum::http::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let suffix = raw.trim().strip_prefix("bytes */")?;
+    suffix.parse::<u64>().ok()
+}
+
+/// 从已通过分片校验的同根 `{ver}.json` 提取 `{ installer_end, index, metadata }`：
+/// - `Ok(None)`：根对象未声明 `installer_end`（缺失、`null` 或 `0`），表明不是 Kachina 安装包；
+/// - `Ok(Some(meta))`：`installer_end` 为不超过 `logical_size` 的正整数，缺失或 `null` 的 `index`/`metadata` 视为 `{}`；
+/// - `Err(reason)`：Kachina 投影字段类型非法或 `installer_end > logical_size`。
+pub fn project_kachina_metadata_from_manifest(
+    bytes: &[u8],
+    logical_size: u64,
+) -> Result<Option<KachinaMetadata>, String> {
+    let Value::Object(mut root) =
+        serde_json::from_slice::<Value>(bytes).map_err(|e| format!("invalid root JSON: {e}"))?
+    else {
+        return Err("manifest root is not a JSON object".to_string());
+    };
+
+    let installer_end = match root.remove("installer_end") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| "installer_end must be a non-negative integer".to_string())?;
+            u32::try_from(raw).map_err(|_| "installer_end overflows u32".to_string())?
+        }
+    };
+    if installer_end == 0 {
+        return Ok(None);
+    }
+    if u64::from(installer_end) > logical_size {
+        return Err(format!(
+            "installer_end ({installer_end}) exceeds logical size ({logical_size})"
+        ));
+    }
+
+    let index = extract_optional_object(&mut root, "index")?;
+    let metadata = extract_optional_object(&mut root, "metadata")?;
+
+    Ok(Some(KachinaMetadata {
+        index: Value::Object(index),
+        metadata: Value::Object(metadata),
+        installer_end,
+    }))
+}
+
+fn extract_optional_object(
+    root: &mut serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    match root.remove(field) {
+        None | Some(Value::Null) => Ok(serde_json::Map::new()),
+        Some(Value::Object(map)) => Ok(map),
+        Some(_) => Err(format!("'{field}' must be a JSON object")),
+    }
+}
+
+enum MapMetadataAttempt {
+    Projected(KachinaMetadata),
+    NotKachina,
+    FallbackToRange,
+}
+
+async fn try_fetch_map_kachina_metadata(
+    shared_config: &SharedConfig,
+    flow_service: &FlowService,
+    resid: &str,
+    version: &str,
+) -> DfsResult<MapMetadataAttempt> {
+    let (validated_resid, effective_version) = flow_service
+        .resource_service()
+        .validate_resource_and_version(resid, version, None)
+        .await?;
+    let config_guard = shared_config.load();
+    let Some(resource_config) = config_guard.get_resource(&validated_resid) else {
+        return Err(DfsError::resource_not_found(validated_resid));
+    };
+    if !crate::services::resource_service::resource_uses_map_for_version(
+        resource_config,
+        &effective_version,
+    ) {
+        return Ok(MapMetadataAttempt::FallbackToRange);
+    }
+
+    let target = FlowTarget {
+        resource_id: validated_resid.clone(),
+        version: effective_version.clone(),
+        sub_path: None,
+        ranges: None,
+        file_size: None,
+    };
+    let context = FlowContext::internal(config_guard.internal.egress_ip());
+    let options = FlowOptions {
+        cdn_full_range: false,
+        raw_manifest: true,
+    };
+    let mut penalties = crate::models::FlowPenalties::default();
+
+    for _ in 0..3 {
+        let Ok(flow_result) = flow_service
+            .execute_flow(
+                &target,
+                &context,
+                &options,
+                &resource_config.flow,
+                penalties.clone(),
+                None,
+            )
+            .await
+        else {
+            return Ok(MapMetadataAttempt::FallbackToRange);
+        };
+        let Some(server_id) = flow_result.selected_server_id else {
+            return Ok(MapMetadataAttempt::FallbackToRange);
+        };
+        let Some(raw_path) = crate::services::resource_service::version_path_for_resource(
+            resource_config,
+            &effective_version,
+            Some(&server_id),
+            None,
+        ) else {
+            return Ok(MapMetadataAttempt::FallbackToRange);
+        };
+        if !crate::modules::extent_map::is_map_path(&raw_path) {
+            return Ok(MapMetadataAttempt::FallbackToRange);
+        }
+        let spec = crate::modules::extent_map::parse_map_path(&raw_path)
+            .map_err(DfsError::invalid_config)?;
+        let (Some(server_impl), Some(server_config)) = (
+            config_guard.get_server(&server_id),
+            config_guard.servers.get(&server_id),
+        ) else {
+            return Ok(MapMetadataAttempt::FallbackToRange);
+        };
+
+        let probe = server_impl
+            .fetch_small_file_with_timeout(
+                server_config,
+                &spec.manifest_path,
+                Some(flow_service.data_store()),
+                crate::modules::extent_map::EXTENT_MAP_MAX_BYTES,
+                std::time::Duration::from_secs(6),
+            )
+            .await;
+
+        if let Some(body) = probe.body.as_deref().filter(|_| probe.is_alive)
+            && let Ok(manifest) = flow_service
+                .extent_maps()
+                .store_bytes(
+                    flow_service.data_store(),
+                    &validated_resid,
+                    &effective_version,
+                    body,
+                )
+                .await
+        {
+            return match project_kachina_metadata_from_manifest(body, manifest.size) {
+                Ok(Some(meta)) => Ok(MapMetadataAttempt::Projected(meta)),
+                Ok(None) => Ok(MapMetadataAttempt::NotKachina),
+                Err(reason) => Err(DfsError::internal_error(format!(
+                    "Invalid kachina metadata in extent manifest for {validated_resid}@{effective_version}: {reason}"
+                ))),
+            };
+        }
+
+        crate::modules::extent_map::ExtentMapStore::mark_manifest_dead(
+            flow_service.data_store(),
+            &server_id,
+            &spec.manifest_path,
+            probe.observed_cert_hash,
+        )
+        .await;
+        penalties.banned.push(server_id);
+    }
+
+    Ok(MapMetadataAttempt::FallbackToRange)
 }
 
 /// 解析 KachinaInstaller 索引数据
@@ -402,7 +618,7 @@ pub fn parse_index_data(index_data: &[u8], index_start: u32) -> Value {
 /// * `version` - 版本（可选，默认使用latest）
 ///
 /// # Returns
-/// 返回 Result<Option<KachinaMetadata>, String>，成功时返回解析结果，None表示不是KachinaInstaller文件
+/// 返回 `DfsResult<Option<KachinaMetadata>>`，成功时返回解析结果，`None` 表示不是 KachinaInstaller 文件
 pub async fn parse_kachina_metadata(
     shared_config: &SharedConfig,
     flow_service: &FlowService,
@@ -410,6 +626,14 @@ pub async fn parse_kachina_metadata(
     version: &str,
     sub_path: Option<String>,
 ) -> DfsResult<Option<KachinaMetadata>> {
+    if sub_path.is_none() {
+        match try_fetch_map_kachina_metadata(shared_config, flow_service, resid, version).await? {
+            MapMetadataAttempt::Projected(meta) => return Ok(Some(meta)),
+            MapMetadataAttempt::NotKachina => return Ok(None),
+            MapMetadataAttempt::FallbackToRange => {}
+        }
+    }
+
     // 获取文件的前256字节
     let header_bytes = fetch_file_range(
         shared_config,
@@ -473,4 +697,270 @@ pub async fn parse_kachina_metadata(
             .unwrap_or_else(|| json!({})),
         installer_end: index_start + config_sz + theme_sz,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::flow::{FlowItem, FlowMode, FlowUse};
+    use crate::tests::common::TestEnvironment;
+    use axum::{Router, http::StatusCode, routing::get};
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn fetch_file_range_slices_200_ok_origins_and_handles_tiny_416() {
+        let app = Router::new()
+            .route(
+                "/full200.bin",
+                get(|| async { (StatusCode::OK, vec![42u8; 2048]) }),
+            )
+            .route(
+                "/tiny.bin",
+                get(|| async {
+                    (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(axum::http::header::CONTENT_RANGE, "bytes */32")],
+                        "416",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = crate::tests::mocks::create_default_test_config();
+        let sc = crate::config::ServerConfig {
+            id: "origin".to_string(),
+            url: format!("http://{addr}"),
+            r#type: "direct".to_string(),
+            ..Default::default()
+        };
+        cfg.server_impl.insert(
+            "origin".to_string(),
+            crate::modules::server::ServerImpl::new(&sc).unwrap(),
+        );
+        cfg.servers.insert("origin".to_string(), sc);
+        let flow = vec![FlowItem {
+            insert: None,
+            rules: vec![],
+            mode: FlowMode::AND,
+            r#use: vec![FlowUse::Server {
+                id: "origin".to_string(),
+                weight: 10,
+            }],
+            tier: 0,
+        }];
+        for (rid, path) in [("r200", "/full200.bin"), ("rtiny", "/tiny.bin")] {
+            let mut v = HashMap::new();
+            v.insert("default".to_string(), path.to_string());
+            let mut versions = HashMap::new();
+            versions.insert("default".to_string(), v);
+            cfg.resources.insert(
+                rid.to_string(),
+                crate::config::ResourceConfig {
+                    latest: "1.0.0".to_string(),
+                    versions,
+                    tries: vec![],
+                    server: vec![],
+                    flow: flow.clone(),
+                    challenge: None,
+                    download: crate::config::DownloadPolicy::Disabled,
+                    resource_type: "file".to_string(),
+                    cache_enabled: false,
+                    cache_subpaths: vec![],
+                    cache_max_age: 300,
+                    legacy_client_support: false,
+                    legacy_client_full_range: false,
+                    changelog: None,
+                    version_provider: None,
+                    version_files: vec![],
+                    version_file_split_ttl: 0,
+                },
+            );
+        }
+
+        let env = TestEnvironment::with_config(cfg).await;
+        env.app_context
+            .data_store
+            .set_health_info(
+                "origin",
+                "/tiny.bin",
+                &crate::modules::server::HealthInfo::connectivity(true, Some(0)),
+            )
+            .await
+            .unwrap();
+
+        let slice = fetch_file_range(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "r200",
+            "1.0.0",
+            None,
+            Some(vec![(500, 699)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(slice.len(), 200);
+
+        let tiny = parse_kachina_metadata(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "rtiny",
+            "1.0.0",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(tiny.is_none());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn map_metadata_distinguishes_non_kachina_and_corrupt_projection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cas_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let cas_hits_route = cas_hits.clone();
+        let app = Router::new()
+            .route(
+                "/plain/1.0.0.json",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        serde_json::to_vec(&json!({
+                            "size": 64,
+                            "extents": [{ "offset": 0, "len": 64, "phys_offset": 0, "path": "cas/tiny" }]
+                        }))
+                        .unwrap(),
+                    )
+                }),
+            )
+            .route(
+                "/corrupt/1.0.0.json",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        serde_json::to_vec(&json!({
+                            "size": 64,
+                            "installer_end": 512,
+                            "index": {},
+                            "metadata": {},
+                            "extents": [{ "offset": 0, "len": 64, "phys_offset": 0, "path": "cas/tiny" }]
+                        }))
+                        .unwrap(),
+                    )
+                }),
+            )
+            .route(
+                "/plain/cas/tiny",
+                get(move || {
+                    let hits = cas_hits_route.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, vec![0u8; 64])
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = crate::tests::mocks::create_default_test_config();
+        let sc = crate::config::ServerConfig {
+            id: "origin".to_string(),
+            url: format!("http://{addr}"),
+            r#type: "direct".to_string(),
+            ..Default::default()
+        };
+        cfg.server_impl.insert(
+            "origin".to_string(),
+            crate::modules::server::ServerImpl::new(&sc).unwrap(),
+        );
+        cfg.servers.insert("origin".to_string(), sc);
+
+        let flow = vec![FlowItem {
+            insert: None,
+            rules: vec![],
+            mode: FlowMode::AND,
+            r#use: vec![FlowUse::Server {
+                id: "origin".to_string(),
+                weight: 10,
+            }],
+            tier: 0,
+        }];
+
+        for (id, path) in [
+            ("map_plain", "map:/plain/1.0.0.json"),
+            ("map_corrupt", "map:/corrupt/1.0.0.json"),
+        ] {
+            let mut v = HashMap::new();
+            v.insert("default".to_string(), path.to_string());
+            let mut versions = HashMap::new();
+            versions.insert("default".to_string(), v);
+            cfg.resources.insert(
+                id.to_string(),
+                crate::config::ResourceConfig {
+                    latest: "1.0.0".to_string(),
+                    versions,
+                    tries: vec![],
+                    server: vec![],
+                    flow: flow.clone(),
+                    challenge: None,
+                    download: crate::config::DownloadPolicy::Disabled,
+                    resource_type: "file".to_string(),
+                    cache_enabled: false,
+                    cache_subpaths: vec![],
+                    cache_max_age: 300,
+                    legacy_client_support: false,
+                    legacy_client_full_range: false,
+                    changelog: None,
+                    version_provider: None,
+                    version_files: vec![],
+                    version_file_split_ttl: 0,
+                },
+            );
+        }
+
+        let env = TestEnvironment::with_config(cfg).await;
+
+        let plain = parse_kachina_metadata(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "map_plain",
+            "1.0.0",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(plain.is_none());
+        assert_eq!(cas_hits.load(Ordering::SeqCst), 0);
+
+        let err = parse_kachina_metadata(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "map_corrupt",
+            "1.0.0",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.http_status_code(), 500);
+        assert_eq!(cas_hits.load(Ordering::SeqCst), 0);
+
+        let minimal =
+            project_kachina_metadata_from_manifest(br#"{"size":1024,"installer_end":256}"#, 1024)
+                .unwrap()
+                .unwrap();
+        assert_eq!(minimal.installer_end, 256);
+        assert_eq!(minimal.index, json!({}));
+        assert_eq!(minimal.metadata, json!({}));
+
+        handle.abort();
+    }
 }

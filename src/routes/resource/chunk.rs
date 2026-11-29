@@ -82,6 +82,12 @@ pub async fn get_cdn(
                         format!("Invalid range format in part: {range_part}"),
                     )
                 })?;
+                if start > end {
+                    return Err(DfsError::invalid_input(
+                        "range",
+                        format!("Invalid range bounds in part: {range_part}"),
+                    ));
+                }
                 parsed_ranges.push((start, end));
             } else {
                 return Err(DfsError::invalid_input(
@@ -103,6 +109,9 @@ pub async fn get_cdn(
             let end = end_str
                 .parse::<u32>()
                 .map_err(|_| DfsError::invalid_input("range", "Invalid range format"))?;
+            if start > end {
+                return Err(DfsError::invalid_input("range", "Invalid range bounds"));
+            }
             vec![(start, end)]
         } else {
             return Err(DfsError::invalid_input("range", "Invalid range format"));
@@ -121,7 +130,7 @@ pub async fn get_cdn(
     let file_size = Some(
         ranges
             .iter()
-            .map(|(start, end)| (end - start + 1) as u64)
+            .map(|(start, end)| u64::from(*end) - u64::from(*start) + 1)
             .sum(),
     );
     let file_size_mb = file_size
@@ -131,6 +140,7 @@ pub async fn get_cdn(
     // 使用SessionService统一处理flow执行
     let options = crate::models::FlowOptions {
         cdn_full_range: false,
+        raw_manifest: false,
     };
 
     let capabilities = compute_capabilities(

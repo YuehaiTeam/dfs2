@@ -693,6 +693,51 @@ impl AppConfig {
         (all_errors, all_warnings)
     }
 
+    /// 校验含 `map:` 路径的资源必须满足的隔离约束：
+    /// `download: disabled`、关闭 legacy 兼容、`resource_type == "file"`，且模板路径合法。
+    pub fn validate_map_resources(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut resource_ids: Vec<&String> = self.resources.keys().collect();
+        resource_ids.sort_unstable();
+
+        for resource_id in resource_ids {
+            let resource = &self.resources[resource_id];
+            let mut has_map = false;
+            for (ver_key, server_map) in &resource.versions {
+                for (srv_key, path_tpl) in server_map {
+                    if crate::modules::extent_map::is_map_path(path_tpl) {
+                        has_map = true;
+                        let sample = path_tpl.replace("${version}", "0.0.0");
+                        if let Err(e) = crate::modules::extent_map::parse_map_path(&sample) {
+                            errors.push(format!(
+                                "Resource '{resource_id}' version '{ver_key}' server '{srv_key}' has invalid map path '{path_tpl}': {e}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if !has_map {
+                continue;
+            }
+            if !matches!(resource.download, DownloadPolicy::Disabled) {
+                errors.push(format!(
+                    "Resource '{resource_id}' uses map: paths and must set download: disabled"
+                ));
+            }
+            if resource.legacy_client_support || resource.legacy_client_full_range {
+                errors.push(format!(
+                    "Resource '{resource_id}' uses map: paths and must set legacy_client_support: false and legacy_client_full_range: false"
+                ));
+            }
+            if resource.resource_type != "file" {
+                errors.push(format!(
+                    "Resource '{resource_id}' uses map: paths and must set resource_type: \"file\""
+                ));
+            }
+        }
+        errors
+    }
+
     /// 展开所有资源 `flow` 中的 `insert` 片段引用（严格单层，禁止嵌套或与 `rules`/`use`/`mode` 混用）。
     pub fn expand_flow_inserts(&mut self) -> Result<(), String> {
         let mut snippet_names: Vec<&String> = self.flows.keys().collect();
@@ -878,6 +923,17 @@ impl AppConfig {
             return Err(anyhow::anyhow!(
                 "Server transport validation failed:\n{}",
                 h3_errors.join("\n")
+            ));
+        }
+
+        let map_errors = config.validate_map_resources();
+        if !map_errors.is_empty() {
+            for e in &map_errors {
+                error!("{}", e);
+            }
+            return Err(anyhow::anyhow!(
+                "Map resource validation failed:\n{}",
+                map_errors.join("\n")
             ));
         }
 

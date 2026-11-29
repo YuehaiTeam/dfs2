@@ -326,6 +326,9 @@ impl FromStr for BandwidthRate {
         if s.is_empty() {
             return Err("empty bandwidth rate".to_string());
         }
+        if !s.is_ascii() {
+            return Err(format!("invalid bandwidth rate '{s}'"));
+        }
 
         // 大写 `B/s` 结尾的字节率直接委托 `Size`（与 `size`、`bw_daily` 共享同一套字节单位语义）
         if let Some(size_part) = s.strip_suffix("/s").or_else(|| s.strip_suffix("/S"))

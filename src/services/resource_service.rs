@@ -59,6 +59,13 @@ impl ResourceService {
             return Err(DfsError::version_not_found(resource_id, &effective_version));
         }
 
+        if resource_uses_map_for_version(resource_config, &effective_version)
+            && let Err(reason) =
+                crate::modules::extent_map::validate_version_segment(&effective_version)
+        {
+            return Err(DfsError::invalid_input("version", reason));
+        }
+
         Ok((resource_id.to_string(), effective_version))
     }
 
@@ -193,7 +200,9 @@ pub fn version_file_path_for_resource(
     server_id: Option<&str>,
     version_file: &str,
 ) -> Option<String> {
-    let base_path = version_base_path_for_resource(resource, version, server_id)?;
+    let base_path = crate::modules::extent_map::strip_map_prefix(&version_base_path_for_resource(
+        resource, version, server_id,
+    )?);
     let prefix = if resource.resource_type == "prefix" {
         base_path
     } else if let Some((parent, _)) = base_path.rsplit_once('/') {
@@ -206,6 +215,59 @@ pub fn version_file_path_for_resource(
         base_path
     };
     Some(combine_prefix_path(&prefix, version_file))
+}
+
+/// 判断指定版本下是否有任意节点映射到 `map:` 清单路径。
+pub fn resource_uses_map_for_version(
+    resource: &crate::config::ResourceConfig,
+    version: &str,
+) -> bool {
+    if version_base_path_for_resource(resource, version, None)
+        .is_some_and(|p| crate::modules::extent_map::is_map_path(&p))
+    {
+        return true;
+    }
+    let server_keys = resource
+        .versions
+        .get(version)
+        .into_iter()
+        .chain(resource.versions.get("default"))
+        .flat_map(|m| m.keys());
+    for key in server_keys {
+        if key != "default"
+            && version_base_path_for_resource(resource, version, Some(key))
+                .is_some_and(|p| crate::modules::extent_map::is_map_path(&p))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 为元数据缓存等无需绑定特定节点的场景取一条稳定代表路径（优先 `"default"`，否则按节点 ID 字典序最小者）。
+pub fn any_version_path_for_resource(
+    resource: &crate::config::ResourceConfig,
+    version: &str,
+    sub_path: Option<&str>,
+) -> Option<String> {
+    if let Some(p) = version_path_for_resource(resource, version, None, sub_path) {
+        return Some(p);
+    }
+    if sub_path.is_some() {
+        return None;
+    }
+    let mut keys: Vec<&String> = resource
+        .versions
+        .get(version)
+        .into_iter()
+        .chain(resource.versions.get("default"))
+        .flat_map(|m| m.keys())
+        .filter(|k| k.as_str() != "default")
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.into_iter()
+        .find_map(|k| version_path_for_resource(resource, version, Some(k), None))
 }
 
 pub fn collect_resource_server_ids(resource: &crate::config::ResourceConfig) -> Vec<String> {

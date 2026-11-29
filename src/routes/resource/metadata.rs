@@ -74,12 +74,13 @@ async fn handle_metadata_request_unified(
     }
 
     // 以下是 kachina metadata 处理逻辑
-    let path = match ctx.resource_service.get_version_path(
-        &validated_resid,
-        &effective_version,
-        None,
-        sub_path.as_deref(),
-    ) {
+    let path = match config_guard.get_resource(&validated_resid).and_then(|res| {
+        crate::services::resource_service::any_version_path_for_resource(
+            res,
+            &effective_version,
+            sub_path.as_deref(),
+        )
+    }) {
         Some(p) => p,
         None => {
             let resource_path = if let Some(ref sub_path_val) = sub_path {
@@ -93,14 +94,15 @@ async fn handle_metadata_request_unified(
         }
     };
 
+    let base_meta_key = format!("kachina_meta:{validated_resid}:{effective_version}:{path}");
     let cache_key = if let Ok(prefix) = std::env::var("REDIS_PREFIX") {
         if !prefix.is_empty() {
-            format!("{prefix}:kachina_meta:{path}")
+            format!("{prefix}:{base_meta_key}")
         } else {
-            format!("kachina_meta:{path}")
+            base_meta_key
         }
     } else {
-        format!("kachina_meta:{path}")
+        base_meta_key
     };
 
     drop(config_guard); // 释放配置锁
@@ -121,7 +123,7 @@ async fn handle_metadata_request_unified(
     match kachina::parse_kachina_metadata(
         &ctx.shared_config,
         &ctx.flow_service,
-        &resid,
+        &validated_resid,
         &effective_version,
         sub_path,
     )

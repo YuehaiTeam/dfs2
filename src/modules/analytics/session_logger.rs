@@ -267,13 +267,10 @@ impl SessionLogger {
             || Self::extract_base_url(insight_url) == Self::extract_base_url(cdn_url)
     }
 
-    /// 提取URL的基础部分（去除查询参数）
+    /// 提取URL的基础部分（去除查询参数与 `#fragment`）
     fn extract_base_url(url: &str) -> &str {
-        if let Some(pos) = url.find('?') {
-            &url[..pos]
-        } else {
-            url
-        }
+        let end = url.find(['?', '#']).unwrap_or(url.len());
+        &url[..end]
     }
 
     /// 检查客户端range是否与 chunk key 的 range 段完全匹配。
@@ -654,5 +651,17 @@ mod tests {
         let log = assemble(&stats, None);
         assert_eq!(log.ver, "9.9.9-rc");
         assert_eq!(chunk(&log, "0-").att, 0);
+    }
+
+    #[test]
+    fn fragment_range_urls_match_client_insights() {
+        assert!(SessionLogger::urls_match(
+            "https://cdn.example/bgi/cas/abc",
+            "https://cdn.example/bgi/cas/abc#range=0-"
+        ));
+        assert!(SessionLogger::urls_match(
+            "https://cdn.example/bgi/cas/abc?sig=1",
+            "https://cdn.example/bgi/cas/abc?sig=2#range=100-299"
+        ));
     }
 }
