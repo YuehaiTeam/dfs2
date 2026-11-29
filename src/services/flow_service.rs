@@ -1188,6 +1188,23 @@ impl FlowService {
                     DfsError::path_not_found(&validated_resource_id, &effective_version)
                 })?;
 
+            // 后台普查每 180s 实测一次节点级健康路径并把结论写进存储（TTL 300s）。节点已被判为
+            // 离线时不必再对新资源/新版本逐路径探测：结论一样，代价是每个新路径一次超时。
+            if let Some(node_health_path) = server_config.node_health_path()
+                && node_health_path != resource_path
+                && let Ok(Some(node_health)) = self
+                    .data_store
+                    .get_health_info(&server.0, node_health_path)
+                    .await
+                && !node_health.is_alive
+            {
+                debug!(
+                    "Skipping offline server {}: node health path {} reports not alive",
+                    server.0, node_health_path
+                );
+                return Ok(false);
+            }
+
             if self
                 .version_file_service
                 .is_version_file_request(&validated_resource_id, &effective_version, &resource_path)
