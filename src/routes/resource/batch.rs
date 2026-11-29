@@ -348,6 +348,7 @@ async fn process_chunk_with_preloaded_data(
 
     let options = crate::models::FlowOptions {
         cdn_full_range: false,
+        raw_manifest: false,
     };
 
     let flow_result = ctx
@@ -411,6 +412,12 @@ fn parse_and_validate_ranges(range_str: &str) -> crate::error::DfsResult<Vec<(u3
                         format!("Invalid range format in part: {range_part}"),
                     )
                 })?;
+                if start > end {
+                    return Err(DfsError::invalid_input(
+                        "range",
+                        format!("Invalid range bounds in part: {range_part}"),
+                    ));
+                }
                 parsed_ranges.push((start, end));
             } else {
                 return Err(DfsError::invalid_input(
@@ -432,6 +439,9 @@ fn parse_and_validate_ranges(range_str: &str) -> crate::error::DfsResult<Vec<(u3
             let end = end_str
                 .parse::<u32>()
                 .map_err(|_| DfsError::invalid_input("range", "Invalid range format"))?;
+            if start > end {
+                return Err(DfsError::invalid_input("range", "Invalid range bounds"));
+            }
             vec![(start, end)]
         } else {
             return Err(DfsError::invalid_input("range", "Invalid range format"));
@@ -445,7 +455,7 @@ fn parse_and_validate_ranges(range_str: &str) -> crate::error::DfsResult<Vec<(u3
 fn calculate_file_size_from_ranges(ranges: &[(u32, u32)]) -> u64 {
     ranges
         .iter()
-        .map(|(start, end)| (end - start + 1) as u64)
+        .map(|(start, end)| u64::from(*end) - u64::from(*start) + 1)
         .sum()
 }
 

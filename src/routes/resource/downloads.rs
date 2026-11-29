@@ -124,6 +124,7 @@ async fn fill_cache_via_internal_fetch(
     let context = crate::models::FlowContext::internal(config.internal.egress_ip());
     let options = crate::models::FlowOptions {
         cdn_full_range: false,
+        raw_manifest: false,
     };
 
     let flow_result = match ctx
@@ -563,7 +564,7 @@ pub async fn handle_download_request_unified(
         let range_size = Some(
             ranges
                 .iter()
-                .map(|(start, end)| (end - start + 1) as u64)
+                .map(|(start, end)| u64::from(*end).saturating_sub(u64::from(*start)) + 1)
                 .sum(),
         );
         debug!(
@@ -601,6 +602,7 @@ pub async fn handle_download_request_unified(
     let options = crate::models::FlowOptions {
         cdn_full_range: resource_config.legacy_client_full_range
             && resource_config.legacy_client_support, // 历史客户端全范围模式
+        raw_manifest: false,
     };
 
     // 记录调度结果日志

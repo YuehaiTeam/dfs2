@@ -111,6 +111,10 @@ pub enum DfsError {
     /// 下载不被允许错误
     #[error("Download not allowed for resource '{resource_id}': {reason}")]
     DownloadNotAllowed { resource_id: String, reason: String },
+
+    /// 请求字节范围不可满足（如跨 `map:` 分片边界或落入未映射空隙）
+    #[error("ERR_RANGE_NOT_SATISFIABLE: {reason}")]
+    RangeNotSatisfiable { reason: String },
 }
 
 /// 便捷的结果类型别名
@@ -243,6 +247,13 @@ impl DfsError {
         }
     }
 
+    /// 创建字节范围不可满足错误（HTTP 416）
+    pub fn range_not_satisfiable<S: Into<String>>(reason: S) -> Self {
+        Self::RangeNotSatisfiable {
+            reason: reason.into(),
+        }
+    }
+
     /// 获取错误的 HTTP 状态码
     pub fn http_status_code(&self) -> u16 {
         match self {
@@ -265,6 +276,8 @@ impl DfsError {
             Self::ChallengeVerificationFailed { .. } => 402,
 
             Self::Timeout { .. } => 408,
+
+            Self::RangeNotSatisfiable { .. } => 416,
 
             Self::ServerUnavailable { .. }
             | Self::ServerNotFound { .. }
@@ -323,6 +336,8 @@ impl DfsError {
             Self::PermissionDenied { .. } => "permission",
 
             Self::DownloadNotAllowed { .. } => "download",
+
+            Self::RangeNotSatisfiable { .. } => "range",
 
             Self::InvalidInput { .. } => "input",
 

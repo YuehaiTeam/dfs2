@@ -163,9 +163,12 @@ impl FlowContext {
 }
 
 /// 执行选项 - "如何访问"
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct FlowOptions {
     pub cdn_full_range: bool,
+    /// 内部取件直接请求 `map:` 的原始清单文件，不做分片区间换算。
+    #[serde(default)]
+    pub raw_manifest: bool,
 }
 
 /// Flow执行结果

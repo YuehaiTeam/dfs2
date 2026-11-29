@@ -7,6 +7,7 @@ use crate::{
         FlowTarget, PluginMetadata,
     },
     modules::{
+        extent_map::ExtentMapStore,
         external::geolocation,
         flow::{
             FlowComp, FlowCond, FlowItem, FlowMode, FlowUse, ResourcePattern, SpeedTarget,
@@ -71,6 +72,7 @@ pub struct FlowService {
     bandwidth_cache: crate::services::BandwidthCacheService,
     resource_service: crate::services::ResourceService,
     version_file_service: VersionFileService,
+    extent_maps: ExtentMapStore,
     metrics: Option<Arc<Metrics>>,
 }
 
@@ -97,8 +99,21 @@ impl FlowService {
             bandwidth_cache,
             resource_service,
             version_file_service,
+            extent_maps: ExtentMapStore::new(),
             metrics,
         }
+    }
+
+    pub fn extent_maps(&self) -> &ExtentMapStore {
+        &self.extent_maps
+    }
+
+    pub fn data_store(&self) -> &DataStore {
+        &self.data_store
+    }
+
+    pub fn resource_service(&self) -> &crate::services::ResourceService {
+        &self.resource_service
     }
 
     /// 客户端选点返回 `NO_RES_AVAILABLE` 时按资源计数。
@@ -147,6 +162,8 @@ impl FlowService {
                 .execute_forced_override(&binding, target, context, options)
                 .await;
         }
+
+        self.validate_map_target_upfront(target, options).await?;
 
         let mut server_pool = Vec::new();
         let mut plugin_server_mapping = HashMap::new();
@@ -251,7 +268,7 @@ impl FlowService {
         );
 
         let server = (binding.target_node.clone(), 1);
-        if !self.is_server_healthy(&server, target).await? {
+        if !self.is_server_healthy(&server, target, options).await? {
             return Err(DfsError::server_unavailable(&binding.target_node));
         }
 
@@ -529,7 +546,10 @@ impl FlowService {
                 }
             };
 
-            if self.is_server_healthy(&selected_server, target).await? {
+            if self
+                .is_server_healthy(&selected_server, target, options)
+                .await?
+            {
                 let url = self
                     .generate_server_url(&selected_server, target, context, options)
                     .await?;
@@ -1027,7 +1047,7 @@ impl FlowService {
 
     /// 权重随机选择
     fn weighted_random_selection(&self, pool: &[(String, u32)]) -> DfsResult<(String, u32)> {
-        let total_weight: u32 = pool.iter().map(|(_, weight)| *weight).sum();
+        let total_weight: u64 = pool.iter().map(|(_, weight)| u64::from(*weight)).sum();
         if total_weight == 0 {
             return Err(DfsError::internal_error(
                 "No valid servers with positive weight",
@@ -1040,14 +1060,84 @@ impl FlowService {
         // 抽样区间是半开的 [0, total)，比较必须同为严格小于：写成 `<=` 会让每个条目多占一格，
         // 权重 0 的条目变得可选（`server x 0` 本意是禁用），且靠前的条目被系统性偏向。
         for (server_id, weight) in pool.iter() {
-            if random_weight < *weight {
+            let w = u64::from(*weight);
+            if random_weight < w {
                 return Ok((server_id.clone(), *weight));
             }
-            random_weight -= weight;
+            random_weight -= w;
         }
 
         // 不应该到达这里
         Err(DfsError::internal_error("Weighted selection failed"))
+    }
+
+    /// 对启用 `map:` 的资源在入池前做零源站请求的前置区间校验：
+    /// 形态非法（开放区间、多段区间、`start > end` 或整文件区间模式）恒零源站请求返回 `416`；
+    /// 已缓存（进程内或共享 Redis 投影）清单确认跨段、空隙或越界时，最多一次 Redis 读、零源站请求返回 `416`；
+    /// 缓存全冷时不做前置区间裁决，若后续抽中 `map:` 节点由其取回清单后裁决，若抽中非 `map:` 兜底源则按整文件区间服务。
+    async fn validate_map_target_upfront(
+        &self,
+        target: &FlowTarget,
+        options: &FlowOptions,
+    ) -> DfsResult<()> {
+        if options.raw_manifest || target.sub_path.is_some() {
+            return Ok(());
+        }
+        let effective_version = {
+            let config = self.shared_config.load();
+            let Some(resource) = config.get_resource(&target.resource_id) else {
+                return Ok(());
+            };
+            let ver = if target.version.is_empty() {
+                match self
+                    .resource_service
+                    .get_effective_version(&target.resource_id)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                target.version.clone()
+            };
+            if !crate::services::resource_service::resource_uses_map_for_version(resource, &ver) {
+                return Ok(());
+            }
+            ver
+        };
+
+        if options.cdn_full_range {
+            return Err(DfsError::range_not_satisfiable(
+                "full-file range mode is not supported on map resources",
+            ));
+        }
+        match target.ranges.as_deref() {
+            None | Some([]) => {
+                return Err(DfsError::range_not_satisfiable(
+                    "open or empty range is not satisfiable on map resources",
+                ));
+            }
+            Some([(start, end)]) if start > end => {
+                return Err(DfsError::range_not_satisfiable(format!(
+                    "invalid range {start}-{end}"
+                )));
+            }
+            Some([_]) => {}
+            Some(_) => {
+                return Err(DfsError::range_not_satisfiable(
+                    "multipart ranges are not supported on map resources",
+                ));
+            }
+        }
+
+        if let Some(manifest) = self
+            .extent_maps
+            .get_cached(&self.data_store, &target.resource_id, &effective_version)
+            .await
+        {
+            manifest.resolve_target_ranges(target.ranges.as_deref(), false, "/")?;
+        }
+        Ok(())
     }
 
     /// 检查服务器健康状态
@@ -1055,6 +1145,7 @@ impl FlowService {
         &self,
         server: &(String, u32),
         target: &FlowTarget,
+        options: &FlowOptions,
     ) -> DfsResult<bool> {
         let config = self.shared_config.load();
         if let (Some(server_impl), Some(server_config)) =
@@ -1083,10 +1174,12 @@ impl FlowService {
                     DfsError::path_not_found(&validated_resource_id, &effective_version)
                 })?;
 
+            let probe_path = crate::modules::extent_map::strip_map_prefix(&resource_path);
+
             // 后台普查每 180s 实测一次节点级健康路径并把结论写进存储（TTL 300s）。节点已被判为
             // 离线时不必再对新资源/新版本逐路径探测：结论一样，代价是每个新路径一次超时。
             if let Some(node_health_path) = server_config.node_health_path()
-                && node_health_path != resource_path
+                && node_health_path != probe_path
                 && let Ok(Some(node_health)) = self
                     .data_store
                     .get_health_info(&server.0, node_health_path)
@@ -1117,6 +1210,51 @@ impl FlowService {
                 }
             }
 
+            if crate::modules::extent_map::is_map_path(&resource_path) {
+                let spec = crate::modules::extent_map::parse_map_path(&resource_path).map_err(
+                    |reason| {
+                        DfsError::invalid_config(format!(
+                            "invalid map path '{resource_path}': {reason}"
+                        ))
+                    },
+                )?;
+                if !server_impl
+                    .is_alive(
+                        &server.0,
+                        server_config,
+                        &spec.manifest_path,
+                        Some(&self.data_store),
+                    )
+                    .await
+                {
+                    return Ok(false);
+                }
+                if options.raw_manifest {
+                    return Ok(true);
+                }
+                let Some(manifest) = self
+                    .extent_maps
+                    .get_or_fetch(
+                        &self.data_store,
+                        &validated_resource_id,
+                        &effective_version,
+                        &server.0,
+                        server_config,
+                        server_impl,
+                        &spec.manifest_path,
+                    )
+                    .await
+                else {
+                    return Ok(false);
+                };
+                manifest.resolve_target_ranges(
+                    target.ranges.as_deref(),
+                    options.cdn_full_range,
+                    &spec.base_dir,
+                )?;
+                return Ok(true);
+            }
+
             Ok(server_impl
                 .is_alive(
                     &server.0,
@@ -1138,74 +1276,100 @@ impl FlowService {
         context: &FlowContext,
         options: &FlowOptions,
     ) -> DfsResult<String> {
+        let (validated_resource_id, effective_version) = self
+            .resource_service
+            .validate_resource_and_version(
+                &target.resource_id,
+                &target.version,
+                target.sub_path.as_deref(),
+            )
+            .await?;
+
         let config = self.shared_config.load();
         if let Some(server_impl) = config.get_server(&server.0) {
-            // 简化版路径获取，直接访问配置
             let resource = config
-                .get_resource(&target.resource_id)
-                .ok_or_else(|| DfsError::resource_not_found(&target.resource_id))?;
+                .get_resource(&validated_resource_id)
+                .ok_or_else(|| DfsError::resource_not_found(&validated_resource_id))?;
 
-            // 获取版本路径
-            let path = if let Some(version_map) = resource.versions.get(&target.version) {
-                version_map
-                    .get(&server.0)
-                    .or_else(|| version_map.get("default"))
-            } else {
-                resource
-                    .versions
-                    .get("default")
-                    .and_then(|default_template| {
-                        default_template
+            let raw_path = crate::services::resource_service::version_path_for_resource(
+                resource,
+                &effective_version,
+                Some(&server.0),
+                target.sub_path.as_deref(),
+            )
+            .ok_or_else(|| DfsError::path_not_found(&validated_resource_id, &effective_version))?;
+
+            let (sign_path, sign_ranges, fragment_range) =
+                if crate::modules::extent_map::is_map_path(&raw_path) {
+                    let spec = crate::modules::extent_map::parse_map_path(&raw_path).map_err(
+                        |reason| {
+                            DfsError::invalid_config(format!(
+                                "invalid map path '{raw_path}': {reason}"
+                            ))
+                        },
+                    )?;
+                    if options.raw_manifest {
+                        (spec.manifest_path, None, None)
+                    } else {
+                        let server_config = config
+                            .servers
                             .get(&server.0)
-                            .or_else(|| default_template.get("default"))
-                    })
-            };
+                            .ok_or_else(|| DfsError::server_unavailable(&server.0))?;
+                        let manifest = self
+                            .extent_maps
+                            .get_or_fetch(
+                                &self.data_store,
+                                &validated_resource_id,
+                                &effective_version,
+                                &server.0,
+                                server_config,
+                                server_impl,
+                                &spec.manifest_path,
+                            )
+                            .await
+                            .ok_or_else(|| DfsError::server_unavailable(&server.0))?;
+                        let slice = manifest.resolve_target_ranges(
+                            target.ranges.as_deref(),
+                            options.cdn_full_range,
+                            &spec.base_dir,
+                        )?;
+                        (
+                            slice.object_path,
+                            slice.sign_ranges,
+                            Some(slice.fragment_range),
+                        )
+                    }
+                } else {
+                    let url_ranges = if options.cdn_full_range {
+                        None
+                    } else {
+                        target.ranges.clone()
+                    };
+                    (raw_path, url_ranges, None)
+                };
 
-            let base_path = path
-                .map(|p| p.replace("${version}", &target.version))
-                .ok_or_else(|| DfsError::path_not_found(&target.resource_id, &target.version))?;
-
-            // 处理前缀路径
-            let url_path = match (resource.resource_type.as_str(), &target.sub_path) {
-                ("prefix", Some(sub)) => {
-                    let normalized_sub = normalize_path_simple(sub);
-                    let clean_prefix = base_path.trim_end_matches('/');
-                    format!("{clean_prefix}{normalized_sub}")
-                }
-                ("prefix", None) => {
-                    return Err(DfsError::path_not_found(
-                        &target.resource_id,
-                        &target.version,
-                    ));
-                }
-                (_, _) => base_path,
-            };
-
-            let url_ranges = if options.cdn_full_range {
-                None
-            } else {
-                target.ranges.clone()
-            };
-
-            let url = server_impl
+            let mut url = server_impl
                 .url(
-                    &url_path,
-                    url_ranges,
+                    &sign_path,
+                    sign_ranges,
                     context.session_id.as_deref(),
                     Some(&self.data_store),
                 )
                 .await
                 .map_err(|e| DfsError::internal_error(format!("URL generation failed: {e}")))?;
 
-            // Apply transport URL rewrite if applicable
             if let Some(server_config) = config.servers.get(&server.0) {
                 let health_info = self.get_health_info_for_server(&server.0, target).await;
-                return capabilities::rewrite_url(
+                url = capabilities::rewrite_url(
                     &url,
                     server_config,
                     health_info.as_ref(),
                     &context.capabilities,
-                );
+                )?;
+            }
+
+            if let Some(frag) = fragment_range {
+                url = crate::modules::extent_map::append_range_fragment(&url, &frag);
             }
 
             Ok(url)
@@ -1220,37 +1384,26 @@ impl FlowService {
         server_id: &str,
         target: &FlowTarget,
     ) -> Option<HealthInfo> {
+        let effective_version = if target.version.is_empty() {
+            self.resource_service
+                .get_effective_version(&target.resource_id)
+                .await
+                .ok()?
+        } else {
+            target.version.clone()
+        };
         let path = self.resource_service.get_version_path(
             &target.resource_id,
-            &target.version,
+            &effective_version,
             Some(server_id),
             target.sub_path.as_deref(),
-        );
-        if let Some(resource_path) = path {
-            self.data_store
-                .get_health_info(server_id, &resource_path)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        }
-    }
-}
-
-/// 简化版路径标准化函数（用于FlowService内部）
-fn normalize_path_simple(path: &str) -> String {
-    // 防止目录遍历攻击
-    let cleaned = path
-        .replace("../", "")
-        .replace("..\\", "")
-        .replace("\\", "/");
-
-    // 确保以斜杠开头
-    if !cleaned.starts_with('/') {
-        format!("/{cleaned}")
-    } else {
-        cleaned
+        )?;
+        let health_path = crate::modules::extent_map::strip_map_prefix(&path);
+        self.data_store
+            .get_health_info(server_id, &health_path)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -1295,6 +1448,7 @@ mod tests {
 
         let options = FlowOptions {
             cdn_full_range: false,
+            raw_manifest: false,
         };
 
         (target, context, options)
@@ -4115,6 +4269,7 @@ mod tests {
         };
         let options = FlowOptions {
             cdn_full_range: false,
+            raw_manifest: false,
         };
 
         let flow_items = vec![FlowItem {
@@ -4182,6 +4337,7 @@ mod tests {
         };
         let options = FlowOptions {
             cdn_full_range: false,
+            raw_manifest: false,
         };
 
         let flow_items = vec![FlowItem {
@@ -4813,5 +4969,553 @@ mod tests {
             err.is_err(),
             "h3-only server must stay unusable without h3 capability"
         );
+    }
+
+    // ======================== map: slice routing & cost tests ========================
+
+    #[derive(Default)]
+    struct MockOriginCounters {
+        probe_256: std::sync::atomic::AtomicUsize,
+        full_manifest: std::sync::atomic::AtomicUsize,
+        other_reqs: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn spawn_manifest_origin(
+        manifest_body: &'static str,
+        corrupt_full_body: bool,
+    ) -> (String, Arc<MockOriginCounters>, tokio::task::JoinHandle<()>) {
+        use axum::{Router, extract::State, http::HeaderMap, http::StatusCode, routing::get};
+        use std::sync::atomic::Ordering;
+
+        let counters = Arc::new(MockOriginCounters::default());
+        let state = counters.clone();
+        let app = Router::new()
+            .route(
+                "/bgi/pack/1.0.0.json",
+                get(
+                    move |State(c): State<Arc<MockOriginCounters>>, headers: HeaderMap| async move {
+                        if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok())
+                            && r == "bytes=0-255"
+                        {
+                            c.probe_256.fetch_add(1, Ordering::SeqCst);
+                            let end = manifest_body.len().min(256);
+                            return (
+                                StatusCode::PARTIAL_CONTENT,
+                                [(
+                                    axum::http::header::CONTENT_RANGE,
+                                    format!("bytes 0-{}/{}", end - 1, manifest_body.len()),
+                                )],
+                                manifest_body[..end].to_string(),
+                            );
+                        }
+                        c.full_manifest.fetch_add(1, Ordering::SeqCst);
+                        let body = if corrupt_full_body {
+                            "{broken-json".to_string()
+                        } else {
+                            manifest_body.to_string()
+                        };
+                        (
+                            StatusCode::OK,
+                            [(
+                                axum::http::header::CONTENT_RANGE,
+                                format!("bytes 0-0/{}", body.len()),
+                            )],
+                            body,
+                        )
+                    },
+                ),
+            )
+            .fallback(get({
+                let c2 = counters.clone();
+                move || {
+                    let c2 = c2.clone();
+                    async move {
+                        c2.other_reqs.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "exe-bytes")
+                    }
+                }
+            }))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), counters, handle)
+    }
+
+    fn sample_manifest_json() -> &'static str {
+        r#"{
+            "size": 4096,
+            "extents": [
+                { "offset": 0, "len": 1024, "phys_offset": 0, "path": "cas/00000000000000000000000000000001" },
+                { "offset": 1024, "len": 3072, "phys_offset": 0, "path": "cas/00000000000000000000000000000002" }
+            ],
+            "installer_end": 512,
+            "index": { "a.dll": { "name": "a.dll", "offset": 1024, "raw_offset": 1024, "size": 3072 } },
+            "metadata": { "repo_name": "BetterGI", "tag_name": "1.0.0" }
+        }"#
+    }
+
+    fn build_map_resource_config(servers: Vec<(&str, &str, bool)>) -> crate::config::AppConfig {
+        let mut cfg = crate::tests::mocks::create_default_test_config();
+        cfg.servers.clear();
+        cfg.server_impl.clear();
+        cfg.resources.clear();
+
+        let mut version_map = HashMap::new();
+        let mut flow_uses = Vec::new();
+        for (idx, (id, url, is_map)) in servers.into_iter().enumerate() {
+            let sc = crate::config::ServerConfig {
+                id: id.to_string(),
+                url: url.to_string(),
+                r#type: "direct".to_string(),
+                ..Default::default()
+            };
+            cfg.server_impl.insert(
+                id.to_string(),
+                crate::modules::server::ServerImpl::new(&sc).unwrap(),
+            );
+            cfg.servers.insert(id.to_string(), sc);
+            version_map.insert(
+                id.to_string(),
+                if is_map {
+                    "map:/bgi/pack/${version}.json".to_string()
+                } else {
+                    "/bettergi_${version}.exe".to_string()
+                },
+            );
+            flow_uses.push((
+                if is_map { 0u32 } else { 1u32 },
+                FlowUse::Server {
+                    id: id.to_string(),
+                    weight: 10,
+                },
+                idx,
+            ));
+        }
+
+        let mut tier0 = Vec::new();
+        let mut tier1 = Vec::new();
+        for (tier, u, _) in flow_uses {
+            if tier == 0 {
+                tier0.push(u);
+            } else {
+                tier1.push(u);
+            }
+        }
+        let mut flow = Vec::new();
+        if !tier0.is_empty() {
+            flow.push(FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: tier0,
+                tier: 0,
+            });
+        }
+        if !tier1.is_empty() {
+            flow.push(FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: tier1,
+                tier: 1,
+            });
+        }
+
+        let mut versions = HashMap::new();
+        versions.insert("default".to_string(), version_map);
+        cfg.resources.insert(
+            "bgi_split".to_string(),
+            crate::config::ResourceConfig {
+                latest: "1.0.0".to_string(),
+                versions,
+                tries: vec![],
+                server: vec![],
+                flow,
+                challenge: None,
+                download: crate::config::DownloadPolicy::Disabled,
+                resource_type: "file".to_string(),
+                cache_enabled: false,
+                cache_subpaths: vec![],
+                cache_max_age: 300,
+                legacy_client_support: false,
+                legacy_client_full_range: false,
+                changelog: None,
+                version_provider: None,
+                version_files: vec![],
+                version_file_split_ttl: 0,
+            },
+        );
+        assert!(cfg.validate_map_resources().is_empty());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn map_five_nodes_probe_256b_with_at_most_one_full_manifest_fetch() {
+        use std::sync::atomic::Ordering;
+
+        let names = ["fontinalia", "makoto", "elysia", "mihomo", "xiangling"];
+        let mut origins = Vec::new();
+        for _ in names {
+            origins.push(spawn_manifest_origin(sample_manifest_json(), false).await);
+        }
+        let server_specs: Vec<(&str, &str, bool)> = names
+            .iter()
+            .zip(origins.iter())
+            .map(|(n, (url, _, _))| (*n, url.as_str(), true))
+            .collect();
+
+        let cfg = build_map_resource_config(server_specs);
+        let flow = cfg.resources["bgi_split"].flow.clone();
+        let env = TestEnvironment::with_config(cfg).await;
+        let (_, context, options) = create_test_context();
+
+        let target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(1024),
+            ranges: Some(vec![(0, 1023)]),
+        };
+
+        // Walk through all 5 nodes with empty health cache by adding each chosen node to banned
+        let mut banned = Vec::new();
+        for _ in 0..5 {
+            let res = env
+                .services
+                .flow_service
+                .execute_flow(
+                    &target,
+                    &context,
+                    &options,
+                    &flow,
+                    FlowPenalties {
+                        banned: banned.clone(),
+                        demoted: vec![],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                res.url
+                    .ends_with("/bgi/pack/cas/00000000000000000000000000000001#range=0-")
+            );
+            banned.push(res.selected_server_id.unwrap());
+        }
+
+        let total_probes: usize = origins
+            .iter()
+            .map(|(_, c, _)| c.probe_256.load(Ordering::SeqCst))
+            .sum();
+        let total_full: usize = origins
+            .iter()
+            .map(|(_, c, _)| c.full_manifest.load(Ordering::SeqCst))
+            .sum();
+
+        assert_eq!(total_probes, 5, "each node does exactly one 256B probe");
+        assert_eq!(
+            total_full, 1,
+            "manifest JSON is fetched in full at most once across all 5 mirror nodes"
+        );
+
+        for (_, _, h) in origins {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn map_cross_extent_returns_416_with_zero_upstream_probes_and_no_exe_fallback() {
+        use std::sync::atomic::Ordering;
+
+        let (map_url, map_c, h1) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let (exe_url, exe_c, h2) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let cfg = build_map_resource_config(vec![
+            ("fontinalia", &map_url, true),
+            ("cnb", &exe_url, false),
+        ]);
+        let flow = cfg.resources["bgi_split"].flow.clone();
+        let env = TestEnvironment::with_config(cfg).await;
+        let (_, context, options) = create_test_context();
+
+        // Cold cross-extent request: fetches manifest once, returns 416, never touches cnb (.exe)
+        let bad_target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(400),
+            ranges: Some(vec![(900, 1299)]),
+        };
+        let err = env
+            .services
+            .flow_service
+            .execute_flow(
+                &bad_target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 416);
+        assert!(err.to_string().starts_with("ERR_RANGE_NOT_SATISFIABLE:"));
+        assert_eq!(
+            exe_c.other_reqs.load(Ordering::SeqCst),
+            0,
+            "416 must never fall back to cnb"
+        );
+
+        // Warm cross-extent request: 0 new upstream requests to ANY server
+        let probes_before = map_c.probe_256.load(Ordering::SeqCst);
+        let full_before = map_c.full_manifest.load(Ordering::SeqCst);
+        let err2 = env
+            .services
+            .flow_service
+            .execute_flow(
+                &bad_target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.http_status_code(), 416);
+        assert_eq!(map_c.probe_256.load(Ordering::SeqCst), probes_before);
+        assert_eq!(map_c.full_manifest.load(Ordering::SeqCst), full_before);
+        assert_eq!(exe_c.other_reqs.load(Ordering::SeqCst), 0);
+
+        // Subrange inside second extent [1024, 4096) -> physical 100-299
+        let sub_target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(200),
+            ranges: Some(vec![(1124, 1323)]),
+        };
+        let ok = env
+            .services
+            .flow_service
+            .execute_flow(
+                &sub_target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            ok.url
+                .ends_with("/bgi/pack/cas/00000000000000000000000000000002#range=100-299")
+        );
+
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn map_cold_start_broken_manifest_marks_node_dead_and_fails_over() {
+        let (bad_url, _, h_bad) = spawn_manifest_origin(sample_manifest_json(), true).await;
+        let (good_url, _, h_good) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let cfg = build_map_resource_config(vec![
+            ("bad_map", &bad_url, true),
+            ("good_map", &good_url, true),
+        ]);
+        // Put bad_map at tier 0 and good_map at tier 1 to force deterministic order
+        let flow = vec![
+            FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: vec![FlowUse::Server {
+                    id: "bad_map".to_string(),
+                    weight: 10,
+                }],
+                tier: 0,
+            },
+            FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: vec![FlowUse::Server {
+                    id: "good_map".to_string(),
+                    weight: 10,
+                }],
+                tier: 1,
+            },
+        ];
+        let env = TestEnvironment::with_config(cfg).await;
+        let (_, context, options) = create_test_context();
+        let target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(1024),
+            ranges: Some(vec![(0, 1023)]),
+        };
+
+        let res = env
+            .services
+            .flow_service
+            .execute_flow(
+                &target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .expect("broken manifest node must fail over cleanly to healthy mirror");
+        assert_eq!(res.selected_server_id.as_deref(), Some("good_map"));
+
+        let bad_health = env
+            .app_context
+            .data_store
+            .get_health_info("bad_map", "/bgi/pack/1.0.0.json")
+            .await
+            .unwrap()
+            .expect("bad_map health recorded");
+        assert!(!bad_health.is_alive);
+
+        h_bad.abort();
+        h_good.abort();
+    }
+
+    #[tokio::test]
+    async fn map_h3_trust_preserves_cert_and_range_fragment_and_kachina_projects_root() {
+        use std::sync::atomic::Ordering;
+
+        let (map_url, map_c, h1) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let mut cfg = build_map_resource_config(vec![("fontinalia", &map_url, true)]);
+        let observed = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        // Add an h3_only trust node whose health is pre-cached at /bgi/pack/1.0.0.json
+        let h3_sc = crate::config::ServerConfig {
+            id: "h3_map".to_string(),
+            url: "https://h3-map.example.com".to_string(),
+            r#type: "direct".to_string(),
+            h3_only: true,
+            cert_hash: Some("trust".to_string()),
+            ..Default::default()
+        };
+        cfg.server_impl.insert(
+            "h3_map".to_string(),
+            crate::modules::server::ServerImpl::new(&h3_sc).unwrap(),
+        );
+        cfg.servers.insert("h3_map".to_string(), h3_sc);
+        cfg.resources
+            .get_mut("bgi_split")
+            .unwrap()
+            .versions
+            .get_mut("default")
+            .unwrap()
+            .insert(
+                "h3_map".to_string(),
+                "map:/bgi/pack/${version}.json".to_string(),
+            );
+
+        let env = TestEnvironment::with_config(cfg).await;
+
+        // 1. Kachina metadata root projection warms ExtentMapStore in 1 GET and 0 cas/* requests
+        let meta = crate::modules::external::kachina::parse_kachina_metadata(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "bgi_split",
+            "1.0.0",
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("kachina projected");
+        assert_eq!(meta.installer_end, 512);
+        assert_eq!(meta.metadata["tag_name"], "1.0.0");
+        assert_eq!(map_c.full_manifest.load(Ordering::SeqCst), 1);
+        assert_eq!(map_c.other_reqs.load(Ordering::SeqCst), 0);
+
+        // 2. h3_only + trust uses cached ExtentMapStore + observed_cert_hash at /bgi/pack/1.0.0.json
+        env.app_context
+            .data_store
+            .set_health_info(
+                "h3_map",
+                "/bgi/pack/1.0.0.json",
+                &HealthInfo {
+                    is_alive: true,
+                    file_size: Some(512),
+                    last_check: chrono::Utc::now().timestamp() as u64,
+                    observed_cert_hash: Some(observed.to_string()),
+                    content_hash: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let (_, mut context, options) = create_test_context();
+        context.capabilities.h3 = true;
+        let h3_flow = vec![FlowItem {
+            insert: None,
+            rules: vec![],
+            mode: FlowMode::AND,
+            r#use: vec![FlowUse::Server {
+                id: "h3_map".to_string(),
+                weight: 10,
+            }],
+            tier: 0,
+        }];
+        let target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(200),
+            ranges: Some(vec![(1024, 1223)]),
+        };
+        let res = env
+            .services
+            .flow_service
+            .execute_flow(
+                &target,
+                &context,
+                &options,
+                &h3_flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.url,
+            format!(
+                "http3://h3-map.example.com/bgi/pack/cas/00000000000000000000000000000002#cert={observed}&range=0-199"
+            )
+        );
+
+        h1.abort();
+    }
+
+    #[test]
+    fn map_resource_config_validation_enforces_isolation_gates() {
+        let mut cfg = build_map_resource_config(vec![("s1", "https://cdn.example.com", true)]);
+        cfg.resources.get_mut("bgi_split").unwrap().download =
+            crate::config::DownloadPolicy::Enabled;
+        assert!(!cfg.validate_map_resources().is_empty());
+
+        let mut cfg2 = build_map_resource_config(vec![("s1", "https://cdn.example.com", true)]);
+        cfg2.resources
+            .get_mut("bgi_split")
+            .unwrap()
+            .legacy_client_support = true;
+        assert!(!cfg2.validate_map_resources().is_empty());
+
+        let mut cfg3 = build_map_resource_config(vec![("s1", "https://cdn.example.com", true)]);
+        cfg3.resources.get_mut("bgi_split").unwrap().resource_type = "prefix".to_string();
+        assert!(!cfg3.validate_map_resources().is_empty());
     }
 }
