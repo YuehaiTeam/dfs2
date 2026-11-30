@@ -18,7 +18,7 @@ pub struct MetadataQuery {
 }
 
 // 统一的metadata处理函数
-async fn handle_metadata_request_unified(
+pub(crate) async fn handle_metadata_request_unified(
     resid: String,
     sub_path: Option<String>, // None=普通资源, Some=前缀资源
     with_metadata: bool,

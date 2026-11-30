@@ -5,10 +5,14 @@
 //! 本模块仅按 `(resid, version)` 缓存精简后的区间表，跨镜像节点共享同一份解析结果。
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use dashmap::DashMap;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -32,6 +36,13 @@ pub struct MapPathSpec {
     pub manifest_path: String,
     /// 清单所在目录（如 `"/bgi/pack"` 或 `"/"`），用于拼接相对 `cas/*` 对象路径。
     pub base_dir: String,
+}
+
+impl MapPathSpec {
+    /// 将清单内的相对分片路径拼接为后端对象绝对路径。
+    pub fn resolve_extent_path(&self, rel_path: &str) -> String {
+        join_base_dir(&self.base_dir, rel_path)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,7 +104,7 @@ fn has_forbidden_path_chars(s: &str) -> bool {
         .any(|b| b.is_ascii_control() || matches!(b, b'\\' | b'?' | b'#' | b'%'))
 }
 
-/// 校验用于替换 `map:` 路径模板 `${version}` 的版本段，拒绝路径穿越与编码歧义字符。
+/// 校验用于替换路径模板 `${version}` 的版本段，拒绝路径穿越与编码歧义字符。
 pub fn validate_version_segment(version: &str) -> Result<(), String> {
     if version.is_empty() || version == "." || version == ".." {
         return Err("invalid version segment".to_string());
@@ -396,12 +407,34 @@ fn extent_map_redis_key(resid: &str, version: &str) -> String {
 
 type VersionKey = (String, String);
 type MemEntry = (Instant, Arc<ValidatedManifest>);
+type FlightKey = (String, String);
+type FlightOutcome = Option<(Arc<ValidatedManifest>, Bytes)>;
+type FlightFuture = futures::future::Shared<Pin<Box<dyn Future<Output = FlightOutcome> + Send>>>;
 
-/// 版本级分片清单缓存（进程内 `DashMap` + `DataStore` 精简投影 + `(resid, version)` singleflight）。
+struct FlightCleanup {
+    inflight: Arc<DashMap<FlightKey, FlightFuture>>,
+    key: Option<FlightKey>,
+}
+
+impl FlightCleanup {
+    fn finish(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.inflight.remove(&key);
+        }
+    }
+}
+
+impl Drop for FlightCleanup {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// 版本级分片清单缓存（进程内 `DashMap` + `DataStore` 精简投影 + 单节点 `(server_id, manifest_path)` 在途共享）。
 #[derive(Clone, Default)]
 pub struct ExtentMapStore {
     mem: Arc<DashMap<VersionKey, MemEntry>>,
-    inflight: Arc<DashMap<VersionKey, Arc<tokio::sync::Mutex<()>>>>,
+    inflight: Arc<DashMap<FlightKey, FlightFuture>>,
 }
 
 impl ExtentMapStore {
@@ -485,7 +518,101 @@ impl ExtentMapStore {
         Ok(arc)
     }
 
-    /// 命中则返回缓存；冷未命中时按 `(resid, version)` 合并单次拉取，拉取或校验失败将该节点标死。
+    /// 从指定节点拉取完整清单并写入版本缓存，按 `(server_id, manifest_path)` 共享同一次在途请求：
+    /// 同节点并发请求合并为单次拉取并在同一时限内同时返回，慢节点绝不阻塞其它镜像节点。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_from_server(
+        &self,
+        data_store: &DataStore,
+        resid: &str,
+        version: &str,
+        server_id: &str,
+        server_config: &ServerConfig,
+        server_impl: &ServerImpl,
+        manifest_path: &str,
+    ) -> FlightOutcome {
+        if data_store
+            .get_health_info(server_id, manifest_path)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|h| !h.is_alive)
+        {
+            return None;
+        }
+
+        let flight_key = (server_id.to_string(), manifest_path.to_string());
+        let shared = match self.inflight.entry(flight_key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let store = self.clone();
+                let ds = data_store.clone();
+                let resid = resid.to_string();
+                let version = version.to_string();
+                let sid = server_id.to_string();
+                let sc = server_config.clone();
+                let si = server_impl.clone();
+                let mpath = manifest_path.to_string();
+                let inflight_map = self.inflight.clone();
+
+                let handle = tokio::spawn(async move {
+                    let mut cleanup = FlightCleanup {
+                        inflight: inflight_map,
+                        key: Some(flight_key),
+                    };
+                    let probe = si
+                        .fetch_small_file_with_timeout(
+                            &sc,
+                            &mpath,
+                            Some(&ds),
+                            EXTENT_MAP_MAX_BYTES,
+                            EXTENT_MAP_FETCH_TIMEOUT,
+                        )
+                        .await;
+
+                    let res = match probe.body.filter(|_| probe.is_alive) {
+                        Some(vec_body) => {
+                            let raw = Bytes::from(vec_body);
+                            match store.store_bytes(&ds, &resid, &version, &raw).await {
+                                Ok(manifest) => Some((manifest, raw)),
+                                Err(e) => {
+                                    warn!(
+                                        "Invalid extent manifest from server {sid} path {mpath}: {e}"
+                                    );
+                                    Self::mark_manifest_dead(
+                                        &ds,
+                                        &sid,
+                                        &mpath,
+                                        probe.observed_cert_hash,
+                                    )
+                                    .await;
+                                    None
+                                }
+                            }
+                        }
+                        None => {
+                            warn!("Failed to fetch extent manifest from server {sid} path {mpath}");
+                            Self::mark_manifest_dead(&ds, &sid, &mpath, probe.observed_cert_hash)
+                                .await;
+                            None
+                        }
+                    };
+                    cleanup.finish();
+                    res
+                });
+
+                let fut: Pin<Box<dyn Future<Output = FlightOutcome> + Send>> =
+                    Box::pin(async move { handle.await.ok().flatten() });
+                let shared = fut.shared();
+                entry.insert(shared.clone());
+                shared
+            }
+        };
+
+        shared.await
+    }
+
+    /// 命中版本缓存则直接返回；未命中时从指定节点合并单次拉取，拉取或校验失败将该节点标死。
     #[allow(clippy::too_many_arguments)]
     pub async fn get_or_fetch(
         &self,
@@ -500,73 +627,65 @@ impl ExtentMapStore {
         if let Some(cached) = self.get_cached(data_store, resid, version).await {
             return Some(cached);
         }
+        self.fetch_from_server(
+            data_store,
+            resid,
+            version,
+            server_id,
+            server_config,
+            server_impl,
+            manifest_path,
+        )
+        .await
+        .map(|(manifest, _)| manifest)
+    }
 
-        let key = (resid.to_string(), version.to_string());
-        let lock = self
-            .inflight
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-
-        let guard = lock.lock().await;
-        let outcome = if let Some(cached) = self.get_cached(data_store, resid, version).await {
-            Some(cached)
-        } else if data_store
-            .get_health_info(server_id, manifest_path)
+    /// 解析 `map:` 资源在指定节点上的首条物理分片路径与有界探测区间 `(path, phys_start, phys_end, logical_size)`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_probe_slice(
+        &self,
+        data_store: &DataStore,
+        resid: &str,
+        version: &str,
+        server_id: &str,
+        server_config: &ServerConfig,
+        server_impl: &ServerImpl,
+        raw_path: &str,
+        max_bytes: u64,
+    ) -> Result<(String, u32, u32, u64), String> {
+        let spec = parse_map_path(raw_path).map_err(|e| format!("invalid map path: {e}"))?;
+        let Some(manifest) = self
+            .get_or_fetch(
+                data_store,
+                resid,
+                version,
+                server_id,
+                server_config,
+                server_impl,
+                &spec.manifest_path,
+            )
             .await
-            .ok()
-            .flatten()
-            .is_some_and(|h| !h.is_alive)
-        {
-            None
-        } else {
-            let probe = server_impl
-                .fetch_small_file_with_timeout(
-                    server_config,
-                    manifest_path,
-                    Some(data_store),
-                    EXTENT_MAP_MAX_BYTES,
-                    EXTENT_MAP_FETCH_TIMEOUT,
-                )
-                .await;
-
-            match probe.body.as_deref().filter(|_| probe.is_alive) {
-                Some(body) => match self.store_bytes(data_store, resid, version, body).await {
-                    Ok(manifest) => Some(manifest),
-                    Err(e) => {
-                        warn!(
-                            "Invalid extent manifest from server {server_id} path {manifest_path}: {e}"
-                        );
-                        Self::mark_manifest_dead(
-                            data_store,
-                            server_id,
-                            manifest_path,
-                            probe.observed_cert_hash,
-                        )
-                        .await;
-                        None
-                    }
-                },
-                None => {
-                    warn!(
-                        "Failed to fetch extent manifest from server {server_id} path {manifest_path}"
-                    );
-                    Self::mark_manifest_dead(
-                        data_store,
-                        server_id,
-                        manifest_path,
-                        probe.observed_cert_hash,
-                    )
-                    .await;
-                    None
-                }
-            }
+        else {
+            return Err("map manifest is unavailable or invalid on the specified server".into());
         };
-        drop(guard);
-        self.inflight.remove_if(&key, |_, v| {
-            Arc::ptr_eq(v, &lock) && Arc::strong_count(v) == 2
-        });
-        outcome
+        let Some(first_extent) = manifest.extents.first() else {
+            return Err("map manifest contains no extents".into());
+        };
+        let slice_cap = first_extent.len.min(max_bytes);
+        if slice_cap == 0 {
+            return Err("extent length is 0".into());
+        }
+        let p_start = first_extent.phys_offset;
+        let p_end = p_start.saturating_add(slice_cap - 1);
+        let (Ok(s32), Ok(e32)) = (u32::try_from(p_start), u32::try_from(p_end)) else {
+            return Err("physical extent range exceeds a single 32-bit Range limit".into());
+        };
+        Ok((
+            spec.resolve_extent_path(&first_extent.rel_path),
+            s32,
+            e32,
+            manifest.size,
+        ))
     }
 
     pub(crate) async fn mark_manifest_dead(
@@ -702,7 +821,7 @@ mod tests {
                 let hits = bad_hits_route.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     (StatusCode::OK, b"{not valid json".to_vec())
                 }
             }),
@@ -756,38 +875,66 @@ mod tests {
         };
         let good_impl = ServerImpl::new(&good_cfg).unwrap();
 
-        let mut tasks = Vec::new();
+        let t0 = Instant::now();
+        let mut bad_tasks = Vec::new();
         for _ in 0..8 {
             let store = store.clone();
             let ds = env.app_context.data_store.clone();
             let cfg = bad_cfg.clone();
             let imp = bad_impl.clone();
-            tasks.push(tokio::spawn(async move {
+            bad_tasks.push(tokio::spawn(async move {
                 store
                     .get_or_fetch(&ds, "pkg", "0.1.0", "bad", &cfg, &imp, "/0.1.0.json")
                     .await
             }));
         }
-        for t in tasks {
+        // Launch good node fetch concurrently while bad node is stalled for 250ms
+        let good_task = {
+            let store = store.clone();
+            let ds = env.app_context.data_store.clone();
+            let cfg = good_cfg.clone();
+            let imp = good_impl.clone();
+            tokio::spawn(async move {
+                let res = store
+                    .get_or_fetch(&ds, "pkg", "0.1.0", "good", &cfg, &imp, "/0.1.0.json")
+                    .await;
+                (res, t0.elapsed())
+            })
+        };
+
+        let (recovered, good_elapsed) = good_task.await.unwrap();
+        assert!(recovered.is_some());
+        assert!(
+            good_elapsed < Duration::from_millis(180),
+            "healthy node must not wait on stalled peer ({good_elapsed:?})"
+        );
+        assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+
+        for t in bad_tasks {
             assert!(t.await.unwrap().is_none());
         }
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "8 concurrent failures must share one flight instead of stacking K*250ms"
+        );
         assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
         assert_eq!(store.inflight.len(), 0);
 
-        let recovered = store
-            .get_or_fetch(
+        let (slice_path, ps, pe, total_sz) = store
+            .resolve_probe_slice(
                 &env.app_context.data_store,
                 "pkg",
                 "0.1.0",
                 "good",
                 &good_cfg,
                 &good_impl,
-                "/0.1.0.json",
+                "map:/mirror/pack/0.1.0.json",
+                256,
             )
-            .await;
-        assert!(recovered.is_some());
-        assert_eq!(good_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(store.inflight.len(), 0);
+            .await
+            .unwrap();
+        assert_eq!(slice_path, "/mirror/pack/cas/a");
+        assert_eq!((ps, pe, total_sz), (0, 255, 1024));
 
         bad_srv.abort();
         good_srv.abort();

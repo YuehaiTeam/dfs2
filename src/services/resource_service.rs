@@ -52,18 +52,17 @@ impl ResourceService {
             version.to_string()
         };
 
+        if let Err(reason) =
+            crate::modules::extent_map::validate_version_segment(&effective_version)
+        {
+            return Err(DfsError::invalid_input("version", reason));
+        }
+
         // 验证版本存在性
         if !resource_config.versions.contains_key(&effective_version)
             && !resource_config.versions.contains_key("default")
         {
             return Err(DfsError::version_not_found(resource_id, &effective_version));
-        }
-
-        if resource_uses_map_for_version(resource_config, &effective_version)
-            && let Err(reason) =
-                crate::modules::extent_map::validate_version_segment(&effective_version)
-        {
-            return Err(DfsError::invalid_input("version", reason));
         }
 
         Ok((resource_id.to_string(), effective_version))
@@ -253,9 +252,6 @@ pub fn any_version_path_for_resource(
     if let Some(p) = version_path_for_resource(resource, version, None, sub_path) {
         return Some(p);
     }
-    if sub_path.is_some() {
-        return None;
-    }
     let mut keys: Vec<&String> = resource
         .versions
         .get(version)
@@ -267,7 +263,7 @@ pub fn any_version_path_for_resource(
     keys.sort_unstable();
     keys.dedup();
     keys.into_iter()
-        .find_map(|k| version_path_for_resource(resource, version, Some(k), None))
+        .find_map(|k| version_path_for_resource(resource, version, Some(k), sub_path))
 }
 
 pub fn collect_resource_server_ids(resource: &crate::config::ResourceConfig) -> Vec<String> {
@@ -369,6 +365,15 @@ mod tests {
             version_file_path_for_resource(&resource, "1.0.0", None, "version.json").as_deref(),
             Some("/game/v3/version.json")
         );
+
+        let srv_only = resource.versions.get_mut("1.0.0").unwrap();
+        srv_only.clear();
+        srv_only.insert("srv_b".to_string(), "/b/root".to_string());
+        srv_only.insert("srv_a".to_string(), "/a/root/".to_string());
+        assert_eq!(
+            any_version_path_for_resource(&resource, "1.0.0", Some("pkg/item.bin")).as_deref(),
+            Some("/a/root/pkg/item.bin")
+        );
     }
 
     #[test]
@@ -413,5 +418,37 @@ mod tests {
                 "boost_srv".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn validate_resource_and_version_rejects_traversal_on_non_map_resource() {
+        let mut cfg = crate::tests::mocks::create_default_test_config();
+        let mut tpl = std::collections::HashMap::new();
+        tpl.insert(
+            "default".to_string(),
+            "/releases/${version}/app.exe".to_string(),
+        );
+        cfg.resources
+            .get_mut("test_resource")
+            .unwrap()
+            .versions
+            .insert("default".to_string(), tpl);
+        let env = crate::tests::common::TestEnvironment::with_config(cfg).await;
+
+        for bad in [
+            "../secret",
+            "1.0.0/../../etc",
+            "1.0.0?x=1",
+            "1.0.0#frag",
+            "1.0.0%2f..",
+        ] {
+            let err = env
+                .services
+                .resource_service
+                .validate_resource_and_version("test_resource", bad, None)
+                .await
+                .expect_err("non-map resource must reject forbidden version chars");
+            assert!(matches!(err, DfsError::InvalidInput { ref field, .. } if field == "version"));
+        }
     }
 }

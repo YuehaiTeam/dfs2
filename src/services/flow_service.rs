@@ -330,6 +330,7 @@ impl FlowService {
                         pool.clear();
                         tier_mapping.clear();
                         plugin_server_mapping.clear();
+                        *selection = None;
                     }
                     FlowUse::Server { id, weight } => {
                         self.apply_server_op(
@@ -4761,7 +4762,12 @@ mod tests {
         );
         assert_eq!(tier_mapping.get("fallback_srv"), Some(&1));
 
-        // `clear` 同步重置 `tier_mapping`，后续在更低优先层重填时归属新层
+        // `clear` 同步重置 `tier_mapping` 与先前选点，后续在更低优先层重填时归属新层
+        selection = Some(Poolized {
+            server_id: "node_a".to_string(),
+            weight: 8,
+            tier: 0,
+        });
         for (tier, r#use) in [
             (0u32, vec![FlowUse::Clear]),
             (3, vec!["server cdn_a 4".parse().unwrap()]),
@@ -4791,6 +4797,7 @@ mod tests {
         }
         assert_eq!(pool, vec![("cdn_a".to_string(), 4)]);
         assert_eq!(tier_mapping.get("cdn_a"), Some(&3));
+        assert!(selection.is_none());
     }
 
     #[tokio::test]
