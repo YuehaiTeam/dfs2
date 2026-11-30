@@ -1,342 +1,258 @@
+//! `map:` 分片清单解析、区间换算与版本级缓存。
+//!
+//! 物理映射只关心根 JSON 对象上的 `{ size, extents }`，忽略同根并列的其它元数据字段。
+//! 节点连通性完全复用 [`ServerImpl::is_alive`] 对清单路径的 256B `Range` 探测与 300s 健康缓存；
+//! 本模块仅按 `(resid, version)` 缓存精简后的区间表，跨镜像节点共享同一份解析结果。
+
 use std::collections::HashMap;
-use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::{CertHashPolicy, ServerConfig};
+use crate::config::ServerConfig;
+use crate::error::{DfsError, DfsResult};
 use crate::modules::server::{HealthInfo, ServerImpl};
 use crate::modules::storage::data_store::DataStore;
-use crate::modules::version_file::hash_content;
 
 pub const MAP_PATH_PREFIX: &str = "map:";
 pub const EXTENT_MAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
-pub const EXTENT_MAP_TTL_SECONDS: u32 = 300;
 pub const EXTENT_MAP_VERSION_TTL_SECONDS: u32 = 3600;
-pub const EXTENT_MAP_NEGATIVE_TTL_SECONDS: u64 = 60;
 pub const MAX_ADDRESSABLE_EXTENT_BYTES: u64 = (u32::MAX as u64) + 1;
-/// 请求热路径上单次 manifest 探测的总时限。
-///
-/// 冷启动或节点刚失联时，一次探测若沿用后台普查的 15s 时限，会直接撞爆上游 CDN 的 524 超时。
-/// 热路径宁可快速判负，把重试留给调用方。
-const EXTENT_MAP_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-const RAW_MANIFEST_L1_TTL_SECONDS: u64 = 60;
-const RAW_MANIFEST_L1_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-const EXTENT_MAP_L1_PRUNE_THRESHOLD: usize = 1024;
 
+const EXTENT_MAP_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
+const MEM_CACHE_MAX_ENTRIES: usize = 1024;
+
+/// 解析后的 `map:` 配置路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapPathSpec {
+    /// 存储后端上的清单绝对路径（如 `"/bgi/pack/0.67.0.json"`）。
     pub manifest_path: String,
+    /// 清单所在目录（如 `"/bgi/pack"` 或 `"/"`），用于拼接相对 `cas/*` 对象路径。
     pub base_dir: String,
+}
+
+impl MapPathSpec {
+    /// 将清单内的相对分片路径拼接为后端对象绝对路径。
+    pub fn resolve_extent_path(&self, rel_path: &str) -> String {
+        join_base_dir(&self.base_dir, rel_path)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawExtentMap {
+    size: u64,
+    extents: Vec<RawExtent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawExtent {
+    offset: u64,
+    len: u64,
+    #[serde(default)]
+    phys_offset: u64,
+    path: String,
+}
+
+/// 校验通过的单条逻辑到物理分片映射。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedExtent {
+    pub offset: u64,
+    pub len: u64,
+    pub phys_offset: u64,
+    pub rel_path: String,
+    pub is_full_object: bool,
+}
+
+/// 校验通过且按逻辑偏移升序排列的分片清单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedManifest {
+    pub size: u64,
+    pub extents: Vec<ValidatedExtent>,
+}
+
+/// 单次客户端区间换算出的物理签名参数与 URL `#fragment` 片段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSlice {
+    pub object_path: String,
+    pub sign_ranges: Option<Vec<(u32, u32)>>,
+    pub fragment_range: String,
 }
 
 pub fn is_map_path(path: &str) -> bool {
     path.starts_with(MAP_PATH_PREFIX)
 }
 
-/// Parses a `map:/dir/manifest.json` resource path into the storage manifest path
-/// and its parent directory. Returns `None` when `path` does not carry the `map:` prefix.
-pub fn parse_map_path(path: &str) -> Option<Result<MapPathSpec, String>> {
-    let raw = path.strip_prefix(MAP_PATH_PREFIX)?;
-    Some(parse_manifest_path(raw))
+/// 若路径带 `map:` 前缀则提取其清单路径，否则原样返回。
+pub fn strip_map_prefix(path: &str) -> String {
+    if is_map_path(path)
+        && let Ok(spec) = parse_map_path(path)
+    {
+        return spec.manifest_path;
+    }
+    path.to_string()
 }
 
-fn parse_manifest_path(raw: &str) -> Result<MapPathSpec, String> {
-    if raw.is_empty() {
-        return Err("map: path must not be empty".to_string());
+fn has_forbidden_path_chars(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b'\\' | b'?' | b'#' | b'%'))
+}
+
+/// 校验用于替换路径模板 `${version}` 的版本段，拒绝路径穿越与编码歧义字符。
+pub fn validate_version_segment(version: &str) -> Result<(), String> {
+    if version.is_empty() || version == "." || version == ".." {
+        return Err("invalid version segment".to_string());
     }
-    if raw.ends_with('/') {
+    if version.contains('/') || has_forbidden_path_chars(version) {
         return Err(format!(
-            "map: path '{raw}' must refer to a manifest file, not a directory"
+            "version '{version}' contains forbidden path characters"
         ));
     }
-    if raw
-        .bytes()
-        .any(|b| b == b'\\' || b == b'?' || b == b'#' || b == b'%' || b.is_ascii_control())
-    {
-        return Err(format!("map: path '{raw}' contains forbidden characters"));
+    Ok(())
+}
+
+/// 解析并校验 `map:/dir/ver.json` 形式的路径声明。
+pub fn parse_map_path(raw: &str) -> Result<MapPathSpec, String> {
+    let rest = raw
+        .strip_prefix(MAP_PATH_PREFIX)
+        .ok_or_else(|| "path does not start with 'map:'".to_string())?;
+    if rest.is_empty() || rest.ends_with('/') {
+        return Err("map manifest path must name a file".to_string());
+    }
+    if has_forbidden_path_chars(rest) {
+        return Err("map manifest path contains forbidden characters".to_string());
     }
 
-    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
-    let segments: Vec<&str> = trimmed.split('/').collect();
-    if segments.is_empty()
-        || segments
-            .iter()
-            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
-    {
-        return Err(format!("map: path '{raw}' contains invalid path segments"));
+    let normalized = if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    };
+
+    for seg in normalized[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("invalid segment '{seg}' in map manifest path"));
+        }
     }
 
-    let manifest_path = format!("/{}", segments.join("/"));
-    let base_dir = if segments.len() == 1 {
+    let (parent, _) = normalized
+        .rsplit_once('/')
+        .ok_or_else(|| "map manifest path missing '/'".to_string())?;
+    let base_dir = if parent.is_empty() {
         "/".to_string()
     } else {
-        format!("/{}", segments[..segments.len() - 1].join("/"))
+        parent.to_string()
     };
 
     Ok(MapPathSpec {
-        manifest_path,
+        manifest_path: normalized,
         base_dir,
     })
 }
 
-/// Resolves a relative object path inside an extent manifest against `base_dir`,
-/// rejecting absolute paths, directory traversal, empty segments, percent-encoding, and query/fragment delimiters.
-pub fn resolve_extent_object_path(base_dir: &str, rel_path: &str) -> Result<String, String> {
-    if rel_path.is_empty() {
-        return Err("extent path must not be empty".to_string());
+fn normalize_rel_extent_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.starts_with('/') || raw.ends_with('/') {
+        return Err(format!("extent path '{raw}' must be a relative file path"));
     }
-    if rel_path.starts_with('/') || rel_path.ends_with('/') {
+    if has_forbidden_path_chars(raw) {
         return Err(format!(
-            "extent path '{rel_path}' must be a relative file path"
+            "extent path '{raw}' contains forbidden path characters"
         ));
     }
-    if rel_path
-        .bytes()
-        .any(|b| b == b'\\' || b == b'?' || b == b'#' || b == b'%' || b.is_ascii_control())
-    {
-        return Err(format!(
-            "extent path '{rel_path}' contains forbidden characters"
-        ));
-    }
-
-    for seg in rel_path.split('/') {
+    for seg in raw.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(format!(
-                "extent path '{rel_path}' contains invalid segment '{seg}'"
+                "extent path '{raw}' contains invalid segment '{seg}'"
             ));
         }
     }
+    Ok(raw.to_string())
+}
 
-    if base_dir.is_empty() || base_dir == "/" {
-        Ok(format!("/{rel_path}"))
+fn join_base_dir(base_dir: &str, rel_path: &str) -> String {
+    if base_dir == "/" {
+        format!("/{rel_path}")
     } else {
-        Ok(format!("{}/{rel_path}", base_dir.trim_end_matches('/')))
+        format!("{base_dir}/{rel_path}")
     }
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RawExtent {
-    pub offset: u64,
-    pub len: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub phys_offset: u64,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RawExtentMap {
-    pub size: u64,
-    pub extents: Vec<RawExtent>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedExtent {
-    pub offset: u64,
-    pub len: u64,
-    pub phys_offset: u64,
-    pub resolved_path: String,
-    pub is_full_object: bool,
-}
-
-impl ValidatedExtent {
-    pub fn end(&self) -> u64 {
-        self.offset + self.len
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtentMap {
-    pub size: u64,
-    pub extents: Vec<ValidatedExtent>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedExtentSlice {
-    pub phys_path: String,
-    pub sign_range: Option<(u32, u32)>,
-    pub fragment_range: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnmergeableError {
-    EmptyOrOpenRange,
-    MultipartRange,
-    InvalidBounds {
-        start: u64,
-        end: u64,
-    },
-    OutOfBounds {
-        start: u64,
-        end: u64,
-        size: u64,
-    },
-    UnmappedGap {
-        start: u64,
-        end: u64,
-    },
-    CrossesExtentBoundary {
-        start: u64,
-        end: u64,
-        extent_end: u64,
-    },
-    PhysicalOffsetOverflow {
-        phys_start: u64,
-        phys_end: u64,
-    },
-}
-
-impl fmt::Display for UnmergeableError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyOrOpenRange => {
-                write!(
-                    f,
-                    "ERR_RANGE_NOT_SATISFIABLE: explicit single byte range is required for map resource"
-                )
-            }
-            Self::MultipartRange => {
-                write!(
-                    f,
-                    "ERR_RANGE_NOT_SATISFIABLE: multipart byte ranges are not supported for map resource"
-                )
-            }
-            Self::InvalidBounds { start, end } => {
-                write!(f, "ERR_RANGE_NOT_SATISFIABLE: invalid range {start}-{end}")
-            }
-            Self::OutOfBounds { start, end, size } => {
-                write!(
-                    f,
-                    "ERR_RANGE_NOT_SATISFIABLE: range {start}-{end} exceeds virtual size {size}"
-                )
-            }
-            Self::UnmappedGap { start, end } => {
-                write!(
-                    f,
-                    "ERR_RANGE_NOT_SATISFIABLE: range {start}-{end} starts in an unmapped gap"
-                )
-            }
-            Self::CrossesExtentBoundary {
-                start,
-                end,
-                extent_end,
-            } => {
-                write!(
-                    f,
-                    "ERR_RANGE_NOT_SATISFIABLE: range {start}-{end} crosses extent end {extent_end}"
-                )
-            }
-            Self::PhysicalOffsetOverflow {
-                phys_start,
-                phys_end,
-            } => {
-                write!(
-                    f,
-                    "ERR_RANGE_NOT_SATISFIABLE: physical range {phys_start}-{phys_end} exceeds 32-bit signer limit"
-                )
-            }
-        }
-    }
-}
-
-impl ExtentMap {
-    pub fn parse_and_validate(bytes: &[u8], base_dir: &str) -> Result<Self, String> {
-        Self::parse_and_validate_with_compact(bytes, base_dir).map(|(map, _)| map)
-    }
-
-    /// Parses and validates `{ size, extents }` from a JSON root object while ignoring
-    /// unrelated root keys, returning both the validated `ExtentMap` and its compact
-    /// `{ size, extents }` JSON projection for storage caching.
-    pub fn parse_and_validate_with_compact(
-        bytes: &[u8],
-        base_dir: &str,
-    ) -> Result<(Self, String), String> {
+impl ValidatedManifest {
+    /// 解析清单 JSON 并返回校验后的内存结构与精简 `{ size, extents }` 序列化串。
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<(Self, String), String> {
         let mut raw: RawExtentMap =
-            serde_json::from_slice(bytes).map_err(|e| format!("invalid extent map JSON: {e}"))?;
-        if raw.size == 0 {
-            return Err("extent map virtual size must be positive".to_string());
-        }
-        if raw.size > MAX_ADDRESSABLE_EXTENT_BYTES {
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+        if raw.size == 0 || raw.size > MAX_ADDRESSABLE_EXTENT_BYTES {
             return Err(format!(
-                "extent map virtual size {} exceeds 32-bit addressable limit {}",
-                raw.size, MAX_ADDRESSABLE_EXTENT_BYTES
+                "manifest size {} out of addressable range 1..={MAX_ADDRESSABLE_EXTENT_BYTES}",
+                raw.size
             ));
         }
         if raw.extents.is_empty() {
-            return Err("extent map must contain at least one extent".to_string());
+            return Err("manifest extents cannot be empty".to_string());
         }
 
         raw.extents.sort_by_key(|e| e.offset);
 
-        let mut max_phys_end_by_path: HashMap<String, u64> = HashMap::new();
-        let mut temp_extents = Vec::with_capacity(raw.extents.len());
         let mut prev_end = 0u64;
-
-        for item in &raw.extents {
-            if item.len == 0 {
-                return Err(format!("extent at offset {} has zero length", item.offset));
+        let mut max_phys_end: HashMap<String, u64> = HashMap::with_capacity(raw.extents.len());
+        for ext in &mut raw.extents {
+            if ext.len == 0 {
+                return Err(format!("extent at offset {} has zero length", ext.offset));
             }
-            if item.offset < prev_end {
+            if ext.offset < prev_end {
                 return Err(format!(
-                    "overlapping extents: offset {} precedes previous end {prev_end}",
-                    item.offset
+                    "overlapping extent at offset {} (previous ended at {prev_end})",
+                    ext.offset
                 ));
             }
-            let logical_end = item
+            let logical_end = ext
                 .offset
-                .checked_add(item.len)
-                .ok_or_else(|| format!("logical extent overflow at offset {}", item.offset))?;
+                .checked_add(ext.len)
+                .ok_or_else(|| "extent logical end overflow".to_string())?;
             if logical_end > raw.size {
                 return Err(format!(
-                    "extent [{}..{logical_end}) exceeds virtual size {}",
-                    item.offset, raw.size
+                    "extent {logical_end} exceeds manifest size {}",
+                    raw.size
                 ));
             }
-            let phys_end = item
+            let phys_end = ext
                 .phys_offset
-                .checked_add(item.len)
-                .ok_or_else(|| format!("physical extent overflow for '{}'", item.path))?;
+                .checked_add(ext.len)
+                .ok_or_else(|| "extent physical end overflow".to_string())?;
             if phys_end > MAX_ADDRESSABLE_EXTENT_BYTES {
                 return Err(format!(
-                    "physical extent [{}..{phys_end}) for '{}' exceeds 32-bit addressable limit {}",
-                    item.phys_offset, item.path, MAX_ADDRESSABLE_EXTENT_BYTES
+                    "extent physical end {phys_end} exceeds {MAX_ADDRESSABLE_EXTENT_BYTES}"
                 ));
             }
-            let resolved_path = resolve_extent_object_path(base_dir, &item.path)?;
-
-            max_phys_end_by_path
-                .entry(resolved_path.clone())
+            ext.path = normalize_rel_extent_path(&ext.path)?;
+            max_phys_end
+                .entry(ext.path.clone())
                 .and_modify(|cur| *cur = (*cur).max(phys_end))
                 .or_insert(phys_end);
-
-            temp_extents.push((item.offset, item.len, item.phys_offset, resolved_path));
             prev_end = logical_end;
         }
 
         let compact_json = serde_json::to_string(&raw)
-            .map_err(|e| format!("failed to serialize compact extent map: {e}"))?;
+            .map_err(|e| format!("failed to serialize compact manifest: {e}"))?;
 
-        let extents = temp_extents
+        let extents = raw
+            .extents
             .into_iter()
-            .map(|(offset, len, phys_offset, resolved_path)| {
-                let max_phys_end = max_phys_end_by_path
-                    .get(&resolved_path)
-                    .copied()
-                    .unwrap_or(len);
-                let is_full_object = phys_offset == 0 && len == max_phys_end;
+            .map(|ext| {
+                let is_full_object =
+                    ext.phys_offset == 0 && max_phys_end.get(&ext.path).copied() == Some(ext.len);
                 ValidatedExtent {
-                    offset,
-                    len,
-                    phys_offset,
-                    resolved_path,
+                    offset: ext.offset,
+                    len: ext.len,
+                    phys_offset: ext.phys_offset,
+                    rel_path: ext.path,
                     is_full_object,
                 }
             })
@@ -351,114 +267,93 @@ impl ExtentMap {
         ))
     }
 
+    /// 将逻辑闭区间换算为单对象物理路径、签名区间与 `#range=` 片段；跨段或越界一律报 `416`。
     pub fn resolve_target_ranges(
         &self,
         ranges: Option<&[(u32, u32)]>,
         cdn_full_range: bool,
-    ) -> Result<ResolvedExtentSlice, UnmergeableError> {
+        base_dir: &str,
+    ) -> DfsResult<ResolvedSlice> {
         if cdn_full_range {
-            return Err(UnmergeableError::EmptyOrOpenRange);
+            return Err(DfsError::range_not_satisfiable(
+                "full-file range mode is not supported on map resources",
+            ));
         }
-        let Some(ranges) = ranges else {
-            return Err(UnmergeableError::EmptyOrOpenRange);
+        let (start, end) = match ranges {
+            None | Some([]) => {
+                return Err(DfsError::range_not_satisfiable(
+                    "open or empty range is not satisfiable on map resources",
+                ));
+            }
+            Some([single]) => *single,
+            Some(_) => {
+                return Err(DfsError::range_not_satisfiable(
+                    "multipart ranges are not supported on map resources",
+                ));
+            }
         };
-        if ranges.is_empty() {
-            return Err(UnmergeableError::EmptyOrOpenRange);
+        if start > end {
+            return Err(DfsError::range_not_satisfiable(format!(
+                "invalid range {start}-{end}"
+            )));
         }
-        if ranges.len() > 1 {
-            return Err(UnmergeableError::MultipartRange);
-        }
-        let (start, end) = (u64::from(ranges[0].0), u64::from(ranges[0].1));
-        self.resolve_range(start, end)
-    }
 
-    pub fn resolve_range(
-        &self,
-        start: u64,
-        end_inclusive: u64,
-    ) -> Result<ResolvedExtentSlice, UnmergeableError> {
-        if start > end_inclusive {
-            return Err(UnmergeableError::InvalidBounds {
-                start,
-                end: end_inclusive,
-            });
-        }
-        let Some(req_end_excl) = end_inclusive.checked_add(1) else {
-            return Err(UnmergeableError::InvalidBounds {
-                start,
-                end: end_inclusive,
-            });
-        };
+        let req_start = u64::from(start);
+        let req_end_excl = u64::from(end) + 1;
         if req_end_excl > self.size {
-            return Err(UnmergeableError::OutOfBounds {
-                start,
-                end: end_inclusive,
-                size: self.size,
-            });
+            return Err(DfsError::range_not_satisfiable(format!(
+                "range {start}-{end} exceeds resource size {}",
+                self.size
+            )));
         }
 
-        let Some(idx) = self
-            .extents
-            .partition_point(|e| e.offset <= start)
-            .checked_sub(1)
-        else {
-            return Err(UnmergeableError::UnmappedGap {
-                start,
-                end: end_inclusive,
-            });
-        };
-
-        let extent = &self.extents[idx];
-        let extent_end = extent.end();
-        if start >= extent_end {
-            return Err(UnmergeableError::UnmappedGap {
-                start,
-                end: end_inclusive,
-            });
+        let idx = self.extents.partition_point(|e| e.offset <= req_start);
+        if idx == 0 {
+            return Err(DfsError::range_not_satisfiable(format!(
+                "range {start}-{end} starts before first mapped extent"
+            )));
+        }
+        let extent = &self.extents[idx - 1];
+        let extent_end = extent.offset + extent.len;
+        if req_start >= extent_end {
+            return Err(DfsError::range_not_satisfiable(format!(
+                "range {start}-{end} falls in unmapped gap"
+            )));
         }
         if req_end_excl > extent_end {
-            return Err(UnmergeableError::CrossesExtentBoundary {
-                start,
-                end: end_inclusive,
-                extent_end,
-            });
+            return Err(DfsError::range_not_satisfiable(format!(
+                "range {start}-{end} crosses extent boundary at {extent_end}"
+            )));
         }
 
-        let rel_start = start - extent.offset;
-        let req_len = req_end_excl - start;
+        let req_len = req_end_excl - req_start;
+        let rel_start = req_start - extent.offset;
+        let object_path = join_base_dir(base_dir, &extent.rel_path);
 
         if rel_start == 0 && req_len == extent.len && extent.is_full_object {
-            return Ok(ResolvedExtentSlice {
-                phys_path: extent.resolved_path.clone(),
-                sign_range: None,
+            Ok(ResolvedSlice {
+                object_path,
+                sign_ranges: None,
                 fragment_range: "0-".to_string(),
-            });
+            })
+        } else {
+            let phys_start = (extent.phys_offset + rel_start) as u32;
+            let phys_end = (extent.phys_offset + rel_start + req_len - 1) as u32;
+            Ok(ResolvedSlice {
+                object_path,
+                sign_ranges: Some(vec![(phys_start, phys_end)]),
+                fragment_range: format!("{phys_start}-{phys_end}"),
+            })
         }
-
-        let phys_start = extent.phys_offset + rel_start;
-        let phys_end_incl = phys_start + req_len - 1;
-        let (Ok(sign_start), Ok(sign_end)) =
-            (u32::try_from(phys_start), u32::try_from(phys_end_incl))
-        else {
-            return Err(UnmergeableError::PhysicalOffsetOverflow {
-                phys_start,
-                phys_end: phys_end_incl,
-            });
-        };
-
-        Ok(ResolvedExtentSlice {
-            phys_path: extent.resolved_path.clone(),
-            sign_range: Some((sign_start, sign_end)),
-            fragment_range: format!("{phys_start}-{phys_end_incl}"),
-        })
     }
 }
 
+/// 在协议重写后的 URL 上追加或替换 `range=` fragment 键，保留已有的 `#cert=` / `#user=` 等参数。
 pub fn append_range_fragment(url: &str, fragment_range: &str) -> String {
     if let Some((base, frag)) = url.split_once('#') {
         let kept: Vec<&str> = frag
             .split('&')
-            .filter(|pair| !pair.is_empty() && !pair.starts_with("range="))
+            .filter(|part| !part.is_empty() && !part.starts_with("range="))
             .collect();
         if kept.is_empty() {
             format!("{base}#range={fragment_range}")
@@ -470,814 +365,578 @@ pub fn append_range_fragment(url: &str, fragment_range: &str) -> String {
     }
 }
 
-pub fn extract_range_fragment(url: &str) -> Option<&str> {
-    let (_, frag) = url.split_once('#')?;
-    for pair in frag.split('&') {
-        if let Some(val) = pair.strip_prefix("range=") {
-            return Some(val);
+/// 剥离 URL `#fragment` 中的 `range=` 键，返回剥离后的 URL 与物理 Range 指令：
+/// - `None`：未携带 `range=`（按原逻辑区间发头）；
+/// - `Some(None)`：`#range=0-`（整物理对象，不发 `Range` 请求头）；
+/// - `Some(Some((start, end)))`：`#range=start-end`（按物理闭区间发 `Range` 请求头）。
+pub fn strip_range_fragment(url: &str) -> (String, Option<Option<(u32, u32)>>) {
+    let Some((base, frag)) = url.split_once('#') else {
+        return (url.to_string(), None);
+    };
+    let mut directive: Option<Option<(u32, u32)>> = None;
+    let mut kept = Vec::new();
+    for part in frag.split('&') {
+        if let Some(val) = part.strip_prefix("range=") {
+            if val == "0-" {
+                directive = Some(None);
+            } else if let Some((s, e)) = val.split_once('-')
+                && let (Ok(start), Ok(end)) = (s.parse::<u32>(), e.parse::<u32>())
+            {
+                directive = Some(Some((start, end)));
+            }
+        } else if !part.is_empty() {
+            kept.push(part);
         }
     }
-    None
+    let cleaned = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}#{}", kept.join("&"))
+    };
+    (cleaned, directive)
 }
 
-pub fn extent_map_storage_key(server_id: &str, resource_path: &str) -> String {
-    let raw = format!("extent_map:{server_id}:{resource_path}");
-    with_redis_prefix(&raw)
+fn extent_map_redis_key(resid: &str, version: &str) -> String {
+    if let Ok(prefix) = std::env::var("REDIS_PREFIX")
+        && !prefix.is_empty()
+    {
+        return format!("{prefix}:extent_map_ver:{resid}:{version}");
+    }
+    format!("extent_map_ver:{resid}:{version}")
 }
 
-pub fn resource_extent_map_storage_key(resource_id: &str, version: &str) -> String {
-    let raw = format!("extent_map_ver:{resource_id}:{version}");
-    with_redis_prefix(&raw)
+type VersionKey = (String, String);
+type MemEntry = (Instant, Arc<ValidatedManifest>);
+type FlightKey = (String, String);
+type FlightOutcome = Option<(Arc<ValidatedManifest>, Bytes)>;
+type FlightFuture = futures::future::Shared<Pin<Box<dyn Future<Output = FlightOutcome> + Send>>>;
+
+struct FlightCleanup {
+    inflight: Arc<DashMap<FlightKey, FlightFuture>>,
+    key: Option<FlightKey>,
 }
 
-fn with_redis_prefix(raw: &str) -> String {
-    match std::env::var("REDIS_PREFIX") {
-        Ok(prefix) if !prefix.is_empty() => format!("{prefix}:{raw}"),
-        _ => raw.to_string(),
+impl FlightCleanup {
+    fn finish(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.inflight.remove(&key);
+        }
     }
 }
 
-type ServerExtentKey = (String, String);
-type ServerHealthStamp = (u64, Option<u64>, Option<String>);
-type ServerExtentEntry = (ServerHealthStamp, Instant, Arc<ExtentMap>);
-type VersionExtentKey = (String, String);
-type VersionExtentEntry = (Instant, Arc<ExtentMap>);
-type RawManifestEntry = (Instant, Bytes);
-type InflightLock = Arc<tokio::sync::Mutex<()>>;
-
-#[derive(Clone, Default)]
-pub struct ExtentMapCache {
-    l1_by_server: Arc<DashMap<ServerExtentKey, ServerExtentEntry>>,
-    l1_by_version: Arc<DashMap<VersionExtentKey, VersionExtentEntry>>,
-    l1_raw_by_version: Arc<DashMap<VersionExtentKey, RawManifestEntry>>,
-    inflight: Arc<DashMap<ServerExtentKey, InflightLock>>,
+impl Drop for FlightCleanup {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
-impl ExtentMapCache {
+/// 版本级分片清单缓存（进程内 `DashMap` + `DataStore` 精简投影 + 单节点 `(server_id, manifest_path)` 在途共享）。
+#[derive(Clone, Default)]
+pub struct ExtentMapStore {
+    mem: Arc<DashMap<VersionKey, MemEntry>>,
+    inflight: Arc<DashMap<FlightKey, FlightFuture>>,
+}
+
+impl ExtentMapStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn cleanup_idle_inflight(&self, key: &ServerExtentKey) {
-        self.inflight
-            .remove_if(key, |_, lock| Arc::strong_count(lock) == 1);
+    fn insert_mem(&self, key: (String, String), manifest: Arc<ValidatedManifest>) {
+        let now = Instant::now();
+        if self.mem.len() >= MEM_CACHE_MAX_ENTRIES {
+            self.mem.retain(|_, (exp, _)| now < *exp);
+            if self.mem.len() >= MEM_CACHE_MAX_ENTRIES
+                && let Some(oldest) = self
+                    .mem
+                    .iter()
+                    .min_by_key(|entry| entry.value().0)
+                    .map(|entry| entry.key().clone())
+            {
+                self.mem.remove(&oldest);
+            }
+        }
+        let expires_at = now + Duration::from_secs(u64::from(EXTENT_MAP_VERSION_TTL_SECONDS));
+        self.mem.insert(key, (expires_at, manifest));
     }
 
-    fn insert_l1_server_entry(
+    /// 仅查询内存与 `DataStore` 中的已缓存版本清单，不触发任何网络请求。
+    pub async fn get_cached(
         &self,
-        key: ServerExtentKey,
-        stamp: ServerHealthStamp,
-        map: Arc<ExtentMap>,
-    ) {
+        data_store: &DataStore,
+        resid: &str,
+        version: &str,
+    ) -> Option<Arc<ValidatedManifest>> {
+        let key = (resid.to_string(), version.to_string());
         let now = Instant::now();
-        if self.l1_by_server.len() >= EXTENT_MAP_L1_PRUNE_THRESHOLD {
-            self.l1_by_server.retain(|_, (_, exp, _)| now < *exp);
-        }
-        self.l1_by_server.insert(
-            key,
-            (
-                stamp,
-                now + Duration::from_secs(u64::from(EXTENT_MAP_TTL_SECONDS)),
-                map,
-            ),
-        );
-    }
-
-    fn insert_l1_version_entry(&self, key: VersionExtentKey, map: Arc<ExtentMap>) {
-        let now = Instant::now();
-        if self.l1_by_version.len() >= EXTENT_MAP_L1_PRUNE_THRESHOLD {
-            self.l1_by_version.retain(|_, (exp, _)| now < *exp);
-        }
-        self.l1_by_version.insert(
-            key,
-            (
-                now + Duration::from_secs(u64::from(EXTENT_MAP_TTL_SECONDS)),
-                map,
-            ),
-        );
-    }
-
-    /// Returns cached raw manifest bytes for `(resource_id, version)` if still fresh in memory.
-    pub fn get_cached_raw_version_bytes(&self, resource_id: &str, version: &str) -> Option<Bytes> {
-        let key = (resource_id.to_string(), version.to_string());
-        if let Some(entry) = self.l1_raw_by_version.get(&key) {
-            if Instant::now() < entry.0 {
+        if let Some(entry) = self.mem.get(&key) {
+            if now < entry.0 {
                 return Some(entry.1.clone());
             }
             drop(entry);
-            self.l1_raw_by_version.remove(&key);
+            self.mem.remove_if(&key, |_, (exp, _)| now >= *exp);
+        }
+
+        let redis_key = extent_map_redis_key(resid, version);
+        if let Ok(Some(compact)) = data_store.get_string(&redis_key).await {
+            match ValidatedManifest::from_json_bytes(compact.as_bytes()) {
+                Ok((manifest, _)) => {
+                    let arc = Arc::new(manifest);
+                    self.insert_mem(key, arc.clone());
+                    return Some(arc);
+                }
+                Err(e) => {
+                    warn!("Ignoring corrupt cached extent map {redis_key}: {e}");
+                }
+            }
         }
         None
     }
 
-    fn store_raw_version_bytes(&self, resource_id: &str, version: &str, raw_bytes: Bytes) {
-        if raw_bytes.len() > RAW_MANIFEST_L1_MAX_TOTAL_BYTES {
-            return;
-        }
-        let now = Instant::now();
-        self.l1_raw_by_version.retain(|_, (exp, _)| now < *exp);
-
-        let key = (resource_id.to_string(), version.to_string());
-        self.l1_raw_by_version.remove(&key);
-
-        let mut total_bytes: usize = self
-            .l1_raw_by_version
-            .iter()
-            .map(|entry| entry.value().1.len())
-            .sum();
-
-        while total_bytes.saturating_add(raw_bytes.len()) > RAW_MANIFEST_L1_MAX_TOTAL_BYTES {
-            let oldest_key = self
-                .l1_raw_by_version
-                .iter()
-                .min_by_key(|entry| entry.value().0)
-                .map(|entry| entry.key().clone());
-            let Some(evict_key) = oldest_key else {
-                break;
-            };
-            if let Some((_, (_, evicted))) = self.l1_raw_by_version.remove(&evict_key) {
-                total_bytes = total_bytes.saturating_sub(evicted.len());
-            } else {
-                break;
-            }
-        }
-
-        self.l1_raw_by_version.insert(
-            key,
-            (
-                now + Duration::from_secs(RAW_MANIFEST_L1_TTL_SECONDS),
-                raw_bytes,
-            ),
-        );
-    }
-
-    /// Returns any already-known `ExtentMap` for `(resource_id, version)` without issuing network probes.
-    pub async fn get_known_version_map(
+    /// 校验原始清单字节并将精简投影写入内存与 `DataStore`。
+    pub async fn store_bytes(
         &self,
         data_store: &DataStore,
-        resource_id: &str,
+        resid: &str,
         version: &str,
-        base_dir: &str,
-    ) -> Option<Arc<ExtentMap>> {
-        let ver_key = (resource_id.to_string(), version.to_string());
-        if let Some(entry) = self.l1_by_version.get(&ver_key) {
-            if Instant::now() < entry.0 {
-                return Some(Arc::clone(&entry.1));
-            }
-            drop(entry);
-            self.l1_by_version.remove(&ver_key);
+        raw_bytes: &[u8],
+    ) -> Result<Arc<ValidatedManifest>, String> {
+        let (manifest, compact_json) = ValidatedManifest::from_json_bytes(raw_bytes)?;
+        let redis_key = extent_map_redis_key(resid, version);
+        if let Err(e) = data_store
+            .set_string(
+                &redis_key,
+                &compact_json,
+                Some(EXTENT_MAP_VERSION_TTL_SECONDS),
+            )
+            .await
+        {
+            warn!("Failed to persist compact extent map {redis_key}: {e}");
         }
-
-        let storage_key = resource_extent_map_storage_key(resource_id, version);
-        let raw = data_store.get_string(&storage_key).await.ok().flatten()?;
-        let parsed = Arc::new(ExtentMap::parse_and_validate(raw.as_bytes(), base_dir).ok()?);
-        self.insert_l1_version_entry(ver_key, Arc::clone(&parsed));
-        Some(parsed)
+        let arc = Arc::new(manifest);
+        self.insert_mem((resid.to_string(), version.to_string()), arc.clone());
+        Ok(arc)
     }
 
-    /// Probes `(server_id, resource_path)` (reusing singleflight & compact storage cache) and
-    /// returns the full raw JSON bytes of the manifest document so independent callers may
-    /// project their own top-level fields without coupling schemas.
+    /// 从指定节点拉取完整清单并写入版本缓存，按 `(server_id, manifest_path)` 共享同一次在途请求：
+    /// 同节点并发请求合并为单次拉取并在同一时限内同时返回，慢节点绝不阻塞其它镜像节点。
     #[allow(clippy::too_many_arguments)]
-    pub async fn probe_server_manifest_bytes(
+    pub async fn fetch_from_server(
         &self,
         data_store: &DataStore,
-        resource_id: &str,
+        resid: &str,
         version: &str,
         server_id: &str,
         server_config: &ServerConfig,
         server_impl: &ServerImpl,
-        resource_path: &str,
-        spec: &MapPathSpec,
-    ) -> Result<Option<Bytes>, String> {
-        let Some(_map) = self
-            .get_or_probe_server_map(
+        manifest_path: &str,
+    ) -> FlightOutcome {
+        if data_store
+            .get_health_info(server_id, manifest_path)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|h| !h.is_alive)
+        {
+            return None;
+        }
+
+        let flight_key = (server_id.to_string(), manifest_path.to_string());
+        let shared = match self.inflight.entry(flight_key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let store = self.clone();
+                let ds = data_store.clone();
+                let resid = resid.to_string();
+                let version = version.to_string();
+                let sid = server_id.to_string();
+                let sc = server_config.clone();
+                let si = server_impl.clone();
+                let mpath = manifest_path.to_string();
+                let inflight_map = self.inflight.clone();
+
+                let handle = tokio::spawn(async move {
+                    let mut cleanup = FlightCleanup {
+                        inflight: inflight_map,
+                        key: Some(flight_key),
+                    };
+                    let probe = si
+                        .fetch_small_file_with_timeout(
+                            &sc,
+                            &mpath,
+                            Some(&ds),
+                            EXTENT_MAP_MAX_BYTES,
+                            EXTENT_MAP_FETCH_TIMEOUT,
+                        )
+                        .await;
+
+                    let res = match probe.body.filter(|_| probe.is_alive) {
+                        Some(vec_body) => {
+                            let raw = Bytes::from(vec_body);
+                            match store.store_bytes(&ds, &resid, &version, &raw).await {
+                                Ok(manifest) => Some((manifest, raw)),
+                                Err(e) => {
+                                    warn!(
+                                        "Invalid extent manifest from server {sid} path {mpath}: {e}"
+                                    );
+                                    Self::mark_manifest_dead(
+                                        &ds,
+                                        &sid,
+                                        &mpath,
+                                        probe.observed_cert_hash,
+                                    )
+                                    .await;
+                                    None
+                                }
+                            }
+                        }
+                        None => {
+                            warn!("Failed to fetch extent manifest from server {sid} path {mpath}");
+                            Self::mark_manifest_dead(&ds, &sid, &mpath, probe.observed_cert_hash)
+                                .await;
+                            None
+                        }
+                    };
+                    cleanup.finish();
+                    res
+                });
+
+                let fut: Pin<Box<dyn Future<Output = FlightOutcome> + Send>> =
+                    Box::pin(async move { handle.await.ok().flatten() });
+                let shared = fut.shared();
+                entry.insert(shared.clone());
+                shared
+            }
+        };
+
+        shared.await
+    }
+
+    /// 命中版本缓存则直接返回；未命中时从指定节点合并单次拉取，拉取或校验失败将该节点标死。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_or_fetch(
+        &self,
+        data_store: &DataStore,
+        resid: &str,
+        version: &str,
+        server_id: &str,
+        server_config: &ServerConfig,
+        server_impl: &ServerImpl,
+        manifest_path: &str,
+    ) -> Option<Arc<ValidatedManifest>> {
+        if let Some(cached) = self.get_cached(data_store, resid, version).await {
+            return Some(cached);
+        }
+        self.fetch_from_server(
+            data_store,
+            resid,
+            version,
+            server_id,
+            server_config,
+            server_impl,
+            manifest_path,
+        )
+        .await
+        .map(|(manifest, _)| manifest)
+    }
+
+    /// 解析 `map:` 资源在指定节点上的首条物理分片路径与有界探测区间 `(path, phys_start, phys_end, logical_size)`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_probe_slice(
+        &self,
+        data_store: &DataStore,
+        resid: &str,
+        version: &str,
+        server_id: &str,
+        server_config: &ServerConfig,
+        server_impl: &ServerImpl,
+        raw_path: &str,
+        max_bytes: u64,
+    ) -> Result<(String, u32, u32, u64), String> {
+        let spec = parse_map_path(raw_path).map_err(|e| format!("invalid map path: {e}"))?;
+        let Some(manifest) = self
+            .get_or_fetch(
                 data_store,
-                resource_id,
+                resid,
                 version,
                 server_id,
                 server_config,
                 server_impl,
-                resource_path,
-                spec,
+                &spec.manifest_path,
             )
-            .await?
+            .await
         else {
-            return Ok(None);
+            return Err("map manifest is unavailable or invalid on the specified server".into());
         };
-
-        if let Some(raw) = self.get_cached_raw_version_bytes(resource_id, version) {
-            return Ok(Some(raw));
+        let Some(first_extent) = manifest.extents.first() else {
+            return Err("map manifest contains no extents".into());
+        };
+        let slice_cap = first_extent.len.min(max_bytes);
+        if slice_cap == 0 {
+            return Err("extent length is 0".into());
         }
-
-        // Compact ExtentMap was recovered from DataStore after a process restart; fetch raw JSON once.
-        let lock_key = (server_id.to_string(), resource_path.to_string());
-        let mutex = self
-            .inflight
-            .entry(lock_key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let out = {
-            let _guard = mutex.lock().await;
-
-            if let Some(raw) = self.get_cached_raw_version_bytes(resource_id, version) {
-                Ok(Some(raw))
-            } else {
-                let probe = server_impl
-                    .fetch_small_file_with_timeout(
-                        server_config,
-                        &spec.manifest_path,
-                        Some(data_store),
-                        EXTENT_MAP_MAX_BYTES,
-                        EXTENT_MAP_PROBE_TIMEOUT,
-                    )
-                    .await;
-                if probe.is_alive
-                    && let Some(body) = probe.body
-                {
-                    let raw_bytes = Bytes::from(body);
-                    self.store_raw_version_bytes(resource_id, version, raw_bytes.clone());
-                    Ok(Some(raw_bytes))
-                } else {
-                    Ok(None)
-                }
-            }
+        let p_start = first_extent.phys_offset;
+        let p_end = p_start.saturating_add(slice_cap - 1);
+        let (Ok(s32), Ok(e32)) = (u32::try_from(p_start), u32::try_from(p_end)) else {
+            return Err("physical extent range exceeds a single 32-bit Range limit".into());
         };
-        drop(mutex);
-        self.cleanup_idle_inflight(&lock_key);
-        out
+        Ok((
+            spec.resolve_extent_path(&first_extent.rel_path),
+            s32,
+            e32,
+            manifest.size,
+        ))
     }
 
-    /// Loads or singleflight-probes the `ExtentMap` for `(server_id, resource_path)`.
-    /// Returns `Ok(Some(map))` when the manifest is valid and cached, or `Ok(None)` when the
-    /// node cannot currently serve a valid manifest for this version.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_or_probe_server_map(
-        &self,
+    pub(crate) async fn mark_manifest_dead(
         data_store: &DataStore,
-        resource_id: &str,
-        version: &str,
         server_id: &str,
-        server_config: &ServerConfig,
-        server_impl: &ServerImpl,
-        resource_path: &str,
-        spec: &MapPathSpec,
-    ) -> Result<Option<Arc<ExtentMap>>, String> {
-        if let Some(cached) = self
-            .try_read_cached_server_map(
-                data_store,
-                resource_id,
-                version,
-                server_id,
-                server_config,
-                resource_path,
-                &spec.base_dir,
-            )
-            .await
-        {
-            return Ok(cached);
-        }
-
-        let lock_key = (server_id.to_string(), resource_path.to_string());
-        let mutex = self
-            .inflight
-            .entry(lock_key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-
-        let out = {
-            let _guard = mutex.lock().await;
-
-            if let Some(cached) = self
-                .try_read_cached_server_map(
-                    data_store,
-                    resource_id,
-                    version,
-                    server_id,
-                    server_config,
-                    resource_path,
-                    &spec.base_dir,
-                )
-                .await
-            {
-                Ok(cached)
-            } else {
-                let probe = server_impl
-                    .fetch_small_file_with_timeout(
-                        server_config,
-                        &spec.manifest_path,
-                        Some(data_store),
-                        EXTENT_MAP_MAX_BYTES,
-                        EXTENT_MAP_PROBE_TIMEOUT,
-                    )
-                    .await;
-
-                let now = chrono::Utc::now().timestamp() as u64;
-
-                let mut parsed_out = None;
-                if probe.is_alive
-                    && let Some(body) = probe.body
-                {
-                    match std::str::from_utf8(&body)
-                        .map_err(|e| format!("manifest is not UTF-8: {e}"))
-                        .and_then(|raw_str| {
-                            ExtentMap::parse_and_validate_with_compact(
-                                raw_str.as_bytes(),
-                                &spec.base_dir,
-                            )
-                        }) {
-                        Ok((parsed_map, compact_json)) => {
-                            let content_hash = Some(hash_content(&body));
-                            let health = HealthInfo {
-                                is_alive: true,
-                                file_size: Some(parsed_map.size),
-                                last_check: now,
-                                observed_cert_hash: probe.observed_cert_hash.clone(),
-                                content_hash: content_hash.clone(),
-                            };
-                            let _ = data_store
-                                .set_health_info(server_id, resource_path, &health)
-                                .await;
-                            let _ = data_store
-                                .set_string(
-                                    &extent_map_storage_key(server_id, resource_path),
-                                    &compact_json,
-                                    Some(EXTENT_MAP_TTL_SECONDS),
-                                )
-                                .await;
-                            let _ = data_store
-                                .set_string(
-                                    &resource_extent_map_storage_key(resource_id, version),
-                                    &compact_json,
-                                    Some(EXTENT_MAP_VERSION_TTL_SECONDS),
-                                )
-                                .await;
-
-                            self.store_raw_version_bytes(resource_id, version, Bytes::from(body));
-
-                            let arc_map = Arc::new(parsed_map);
-                            self.insert_l1_server_entry(
-                                lock_key.clone(),
-                                (now, Some(arc_map.size), content_hash),
-                                Arc::clone(&arc_map),
-                            );
-                            self.insert_l1_version_entry(
-                                (resource_id.to_string(), version.to_string()),
-                                Arc::clone(&arc_map),
-                            );
-                            parsed_out = Some(arc_map);
-                        }
-                        Err(reason) => {
-                            warn!(
-                                server = %server_id,
-                                path = %spec.manifest_path,
-                                "Invalid extent map manifest: {reason}"
-                            );
-                        }
-                    }
-                }
-
-                if parsed_out.is_none() {
-                    let dead_health = HealthInfo {
-                        is_alive: false,
-                        file_size: None,
-                        last_check: now,
-                        observed_cert_hash: probe.observed_cert_hash,
-                        content_hash: None,
-                    };
-                    let _ = data_store
-                        .set_health_info(server_id, resource_path, &dead_health)
-                        .await;
-                    self.l1_by_server.remove(&lock_key);
-                }
-                Ok(parsed_out)
-            }
+        manifest_path: &str,
+        observed_cert_hash: Option<String>,
+    ) {
+        let dead = HealthInfo {
+            is_alive: false,
+            file_size: None,
+            last_check: chrono::Utc::now().timestamp() as u64,
+            observed_cert_hash,
+            content_hash: None,
         };
-        drop(mutex);
-        self.cleanup_idle_inflight(&lock_key);
-        out
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn try_read_cached_server_map(
-        &self,
-        data_store: &DataStore,
-        resource_id: &str,
-        version: &str,
-        server_id: &str,
-        server_config: &ServerConfig,
-        resource_path: &str,
-        base_dir: &str,
-    ) -> Option<Option<Arc<ExtentMap>>> {
-        let server_key = (server_id.to_string(), resource_path.to_string());
-        let cached_health = match data_store.get_health_info(server_id, resource_path).await {
-            Ok(Some(info)) => info,
-            Ok(None) => return None,
-            Err(err) => {
-                if let Some(entry) = self.l1_by_server.get(&server_key)
-                    && Instant::now() < entry.1
-                {
-                    warn!(
-                        server = %server_id,
-                        path = %resource_path,
-                        "Health store read failed ({err}); serving ExtentMap from local L1"
-                    );
-                    return Some(Some(Arc::clone(&entry.2)));
-                }
-                return None;
-            }
-        };
-
-        if !cached_health.is_alive {
-            let now = chrono::Utc::now().timestamp() as u64;
-            if cached_health.last_check == 0
-                || now.saturating_sub(cached_health.last_check) < EXTENT_MAP_NEGATIVE_TTL_SECONDS
-            {
-                return Some(None);
-            }
-            return None;
-        }
-
-        if server_config.h3_only {
-            let policy = server_config
-                .cert_hash_policy()
-                .unwrap_or(CertHashPolicy::ValidCert);
-            if matches!(policy, CertHashPolicy::Trust) && cached_health.observed_cert_hash.is_none()
-            {
-                return None;
-            }
-        }
-
-        let health_stamp: ServerHealthStamp = (
-            cached_health.last_check,
-            cached_health.file_size,
-            cached_health.content_hash,
-        );
-        if let Some(entry) = self.l1_by_server.get(&server_key)
-            && entry.0 == health_stamp
-        {
-            return Some(Some(Arc::clone(&entry.2)));
-        }
-
-        let raw = data_store
-            .get_string(&extent_map_storage_key(server_id, resource_path))
-            .await
-            .ok()
-            .flatten()?;
-        let parsed = Arc::new(ExtentMap::parse_and_validate(raw.as_bytes(), base_dir).ok()?);
-        self.insert_l1_server_entry(server_key, health_stamp, Arc::clone(&parsed));
-        self.insert_l1_version_entry(
-            (resource_id.to_string(), version.to_string()),
-            Arc::clone(&parsed),
-        );
-        Some(Some(parsed))
+        let _ = data_store
+            .set_health_info(server_id, manifest_path, &dead)
+            .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::mocks::TestEnvironment;
-    use axum::{Router, extract::State, http::StatusCode, routing::get};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use serde_json::json;
 
     #[test]
-    fn parse_map_path_extracts_manifest_and_parent_directory() {
-        let nested = parse_map_path("map:/bgi/BetterGI.Install.0.68.0.json")
-            .expect("has prefix")
-            .expect("valid spec");
-        assert_eq!(nested.manifest_path, "/bgi/BetterGI.Install.0.68.0.json");
-        assert_eq!(nested.base_dir, "/bgi");
+    fn parse_map_path_validates_and_extracts_base_dir() {
+        let spec = parse_map_path("map:/bgi/pack/0.67.0.json").unwrap();
+        assert_eq!(spec.manifest_path, "/bgi/pack/0.67.0.json");
+        assert_eq!(spec.base_dir, "/bgi/pack");
 
-        let root = parse_map_path("map:/manifest.json")
-            .expect("has prefix")
-            .expect("valid root spec");
-        assert_eq!(root.manifest_path, "/manifest.json");
-        assert_eq!(root.base_dir, "/");
+        let root_spec = parse_map_path("map:0.67.0.json").unwrap();
+        assert_eq!(root_spec.manifest_path, "/0.67.0.json");
+        assert_eq!(root_spec.base_dir, "/");
 
-        assert!(parse_map_path("/bgi/file.exe").is_none());
-        assert!(parse_map_path("map:").unwrap().is_err());
-        assert!(parse_map_path("map:/bgi/").unwrap().is_err());
-        assert!(parse_map_path("map:/bgi/../secret.json").unwrap().is_err());
-        assert!(
-            parse_map_path("map:/bgi/%2e%2e/secret.json")
-                .unwrap()
-                .is_err()
-        );
-        assert!(parse_map_path("map:/bgi/a?x=1").unwrap().is_err());
-        assert!(parse_map_path("map:/bgi/a#frag").unwrap().is_err());
-    }
-
-    #[test]
-    fn resolve_extent_object_path_rejects_traversal_and_absolute_paths() {
-        assert_eq!(
-            resolve_extent_object_path("/bgi", "cas/9a8b7c").unwrap(),
-            "/bgi/cas/9a8b7c"
-        );
-        assert_eq!(
-            resolve_extent_object_path("/", "cas/9a8b7c").unwrap(),
-            "/cas/9a8b7c"
-        );
         for bad in [
-            "",
-            "/cas/9a8b",
-            "cas/9a8b/",
-            "../cas/9a8b",
-            "cas/../9a8b",
-            "cas/%2e%2e/9a8b",
-            "cas/./9a8b",
-            "cas//9a8b",
-            "cas\\9a8b",
-            "cas/9a8b?sig=1",
-            "cas/9a8b#range=0-",
+            "map:",
+            "map:/bgi/pack/",
+            "map:/bgi/../0.67.0.json",
+            "map:/bgi/./0.67.0.json",
+            "map:/bgi//0.67.0.json",
+            "map:/bgi/0.67.0.json?x=1",
+            "map:/bgi/0.67.0.json#frag",
+            "map:/bgi/%2e%2e/0.67.0.json",
+            "map:\\bgi\\0.67.0.json",
         ] {
-            assert!(
-                resolve_extent_object_path("/bgi", bad).is_err(),
-                "expected '{bad}' to be rejected"
-            );
+            assert!(parse_map_path(bad).is_err(), "expected error for {bad}");
         }
     }
 
     #[test]
-    fn extent_map_resolves_full_objects_subranges_stitched_packs_and_rejects_gaps() {
-        // Extent 0 & Extent 3 share stitched physical pack `cas/pack0`;
-        // Extent 1 & Extent 2 deduplicate to the same standalone CAS object `cas/blob_dup`.
-        let manifest = serde_json::json!({
-            "size": 1000,
-            "extents": [
-                { "offset": 0, "len": 100, "phys_offset": 0, "path": "cas/pack0" },
-                { "offset": 120, "len": 200, "path": "cas/blob_dup" },
-                { "offset": 350, "len": 200, "path": "cas/blob_dup" },
-                { "offset": 600, "len": 300, "phys_offset": 100, "path": "cas/pack0" }
-            ]
-        });
-        let map =
-            ExtentMap::parse_and_validate(manifest.to_string().as_bytes(), "/bgi").expect("valid");
-
-        // Full standalone CAS object (including deduplicated logical extents) -> None + "0-"
-        for (start, end) in [(120, 319), (350, 549)] {
-            let res = map.resolve_range(start, end).unwrap();
-            assert_eq!(res.phys_path, "/bgi/cas/blob_dup");
-            assert_eq!(res.sign_range, None);
-            assert_eq!(res.fragment_range, "0-");
-        }
-
-        // Sub-slice inside standalone CAS object -> explicit physical range
-        let slice = map.resolve_range(130, 179).unwrap();
-        assert_eq!(slice.phys_path, "/bgi/cas/blob_dup");
-        assert_eq!(slice.sign_range, Some((10, 59)));
-        assert_eq!(slice.fragment_range, "10-59");
-
-        // Stitched pack: Extent 0 covers 0..100 of a 400-byte physical file, so NOT "0-"
-        let pack_head = map.resolve_range(0, 99).unwrap();
-        assert_eq!(pack_head.phys_path, "/bgi/cas/pack0");
-        assert_eq!(pack_head.sign_range, Some((0, 99)));
-        assert_eq!(pack_head.fragment_range, "0-99");
-
-        // Stitched pack: Extent 3 maps logical 650..749 -> physical 150..249
-        let pack_tail = map.resolve_range(650, 749).unwrap();
-        assert_eq!(pack_tail.phys_path, "/bgi/cas/pack0");
-        assert_eq!(pack_tail.sign_range, Some((150, 249)));
-        assert_eq!(pack_tail.fragment_range, "150-249");
-
-        // Unmapped gap, cross-extent, out-of-bounds, open/multipart ranges all fail with ERR_RANGE_NOT_SATISFIABLE
-        for bad in [(100, 119), (50, 150), (120, 360), (600, 1000)] {
-            let err = map.resolve_range(bad.0, bad.1).unwrap_err();
-            assert!(
-                err.to_string().starts_with("ERR_RANGE_NOT_SATISFIABLE:"),
-                "{err}"
-            );
-        }
-        assert!(map.resolve_target_ranges(None, false).is_err());
-        assert!(
-            map.resolve_target_ranges(Some(&[(120, 319)]), true)
-                .is_err()
-        );
-        assert!(
-            map.resolve_target_ranges(Some(&[(0, 10), (20, 30)]), false)
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn singleflight_coalesces_concurrent_probes_and_recovers_from_datastore_on_restart() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let manifest_body = serde_json::json!({
+    fn manifest_resolves_full_object_subrange_packed_tail_and_416_cases() {
+        let raw = json!({
             "size": 5000,
             "extents": [
-                { "offset": 0, "len": 2000, "path": "cas/head_hash" },
-                { "offset": 2042, "len": 2958, "path": "cas/big_hash" }
-            ]
-        })
-        .to_string();
-
-        let app = Router::new()
-            .route(
-                "/bgi/app.json",
-                get(
-                    |State((counter, body)): State<(Arc<AtomicUsize>, String)>| async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        (StatusCode::OK, body)
-                    },
-                ),
-            )
-            .with_state((Arc::clone(&hits), manifest_body));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+                { "offset": 0, "len": 1000, "phys_offset": 0, "path": "cas/aaa" },
+                { "offset": 1000, "len": 1500, "phys_offset": 0, "path": "cas/packed" },
+                { "offset": 3000, "len": 1000, "phys_offset": 1500, "path": "cas/packed" }
+            ],
+            "installer_end": 900,
+            "index": { "a": 1 },
+            "metadata": { "tag": "v1" }
         });
+        let (manifest, compact) =
+            ValidatedManifest::from_json_bytes(raw.to_string().as_bytes()).unwrap();
+        assert!(!compact.contains("installer_end"));
 
-        let env = TestEnvironment::new().await;
-        let server_cfg: crate::config::ServerConfig = serde_yaml::from_str(&format!(
-            "id: map_node\ntype: direct\nurl: \"http://{addr}\"\n"
-        ))
-        .unwrap();
-        let server_impl = ServerImpl::new(&server_cfg).unwrap();
-        let resource_path = "map:/bgi/app.json";
-        let spec = parse_map_path(resource_path).unwrap().unwrap();
+        // Whole standalone CAS object -> sign_ranges = None, #range=0-
+        let full = manifest
+            .resolve_target_ranges(Some(&[(0, 999)]), false, "/bgi/pack")
+            .unwrap();
+        assert_eq!(full.object_path, "/bgi/pack/cas/aaa");
+        assert_eq!(full.sign_ranges, None);
+        assert_eq!(full.fragment_range, "0-");
 
-        let cache = ExtentMapCache::new();
-        let mut tasks = Vec::new();
-        for _ in 0..16 {
-            let cache = cache.clone();
-            let store = env.data_store.clone();
-            let cfg = server_cfg.clone();
-            let imp = server_impl.clone();
-            let spec = spec.clone();
-            tasks.push(tokio::spawn(async move {
-                cache
-                    .get_or_probe_server_map(
-                        &store,
-                        "bgi_split",
-                        "0.68.0",
-                        "map_node",
-                        &cfg,
-                        &imp,
-                        resource_path,
-                        &spec,
-                    )
-                    .await
-                    .unwrap()
-                    .expect("manifest loaded")
-            }));
+        // Whole first slice of a shared packed CAS object -> must NOT emit #range=0-
+        let packed_first = manifest
+            .resolve_target_ranges(Some(&[(1000, 2499)]), false, "/bgi/pack")
+            .unwrap();
+        assert_eq!(packed_first.object_path, "/bgi/pack/cas/packed");
+        assert_eq!(packed_first.sign_ranges, Some(vec![(0, 1499)]));
+        assert_eq!(packed_first.fragment_range, "0-1499");
+
+        // Subrange inside second slice of shared packed CAS object
+        let packed_sub = manifest
+            .resolve_target_ranges(Some(&[(3100, 3299)]), false, "/bgi/pack")
+            .unwrap();
+        assert_eq!(packed_sub.object_path, "/bgi/pack/cas/packed");
+        assert_eq!(packed_sub.sign_ranges, Some(vec![(1600, 1799)]));
+        assert_eq!(packed_sub.fragment_range, "1600-1799");
+
+        // Cross-extent, unmapped gap [2500, 3000), OOB, open range, multipart -> all 416
+        for bad in [
+            manifest.resolve_target_ranges(Some(&[(500, 1200)]), false, "/bgi"),
+            manifest.resolve_target_ranges(Some(&[(2500, 2600)]), false, "/bgi"),
+            manifest.resolve_target_ranges(Some(&[(3500, 5000)]), false, "/bgi"),
+            manifest.resolve_target_ranges(None, false, "/bgi"),
+            manifest.resolve_target_ranges(Some(&[(0, 99), (100, 199)]), false, "/bgi"),
+            manifest.resolve_target_ranges(Some(&[(0, 99)]), true, "/bgi"),
+        ] {
+            let err = bad.unwrap_err();
+            assert_eq!(err.http_status_code(), 416);
+            assert!(err.to_string().starts_with("ERR_RANGE_NOT_SATISFIABLE:"));
         }
+    }
 
-        for task in tasks {
-            let map = task.await.unwrap();
-            assert_eq!(map.size, 5000);
-        }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "16 concurrent cold misses must coalesce into a single upstream GET"
-        );
+    #[test]
+    fn fragment_helpers_preserve_transport_keys() {
+        let u = append_range_fragment("http3://node.example/cas/x?s=1#cert=abcd", "0-255");
+        assert_eq!(u, "http3://node.example/cas/x?s=1#cert=abcd&range=0-255");
+        let (clean, dir) = strip_range_fragment(&u);
+        assert_eq!(clean, "http3://node.example/cas/x?s=1#cert=abcd");
+        assert_eq!(dir, Some(Some((0, 255))));
 
-        let health = env
-            .data_store
-            .get_health_info("map_node", resource_path)
-            .await
-            .unwrap()
-            .expect("health info persisted");
-        assert!(health.is_alive);
-        assert_eq!(health.file_size, Some(5000));
-
-        // Simulate process restart with an empty in-memory cache backed by the same DataStore.
-        let restarted_cache = ExtentMapCache::new();
-        let recovered = restarted_cache
-            .get_or_probe_server_map(
-                &env.data_store,
-                "bgi_split",
-                "0.68.0",
-                "map_node",
-                &server_cfg,
-                &server_impl,
-                resource_path,
-                &spec,
-            )
-            .await
-            .unwrap()
-            .expect("recovered from datastore");
-        assert_eq!(recovered.size, 5000);
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "warm DataStore must satisfy cold L1 after restart without re-probing"
-        );
+        let u2 = append_range_fragment("https://node.example/cas/x", "0-");
+        assert_eq!(u2, "https://node.example/cas/x#range=0-");
+        let (clean2, dir2) = strip_range_fragment(&u2);
+        assert_eq!(clean2, "https://node.example/cas/x");
+        assert_eq!(dir2, Some(None));
     }
 
     #[tokio::test]
-    async fn extent_map_cache_persists_compact_projection_without_unrelated_root_fields() {
-        let large_padding = "x".repeat(128 * 1024);
-        let root_json = serde_json::json!({
-            "size": 8192,
-            "extents": [
-                { "offset": 0, "len": 4096, "phys_offset": 0, "path": "cas/head" },
-                { "offset": 4096, "len": 4096, "phys_offset": 128, "path": "cas/tail" }
-            ],
-            "installer_end": 2048,
-            "index": { "a.bin": { "name": "a.bin", "offset": 2100, "raw_offset": 2085, "size": 100 } },
-            "metadata": { "tag_name": "1.0.0", "blob": large_padding }
-        })
-        .to_string();
+    async fn cold_corrupt_manifest_singleflight_coalesces_failure_and_preserves_other_nodes() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let body_clone = root_json.clone();
-        let app = Router::new().route(
-            "/pkg/1.0.0.json",
+        let bad_hits = Arc::new(AtomicUsize::new(0));
+        let bad_hits_route = bad_hits.clone();
+        let bad_app = Router::new().route(
+            "/0.1.0.json",
             get(move || {
-                let b = body_clone.clone();
-                async move { (StatusCode::OK, b) }
+                let hits = bad_hits_route.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    (StatusCode::OK, b"{not valid json".to_vec())
+                }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+        let good_hits = Arc::new(AtomicUsize::new(0));
+        let good_hits_route = good_hits.clone();
+        let good_app = Router::new().route(
+            "/0.1.0.json",
+            get(move || {
+                let hits = good_hits_route.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        serde_json::to_vec(&json!({
+                            "size": 1024,
+                            "extents": [{ "offset": 0, "len": 1024, "phys_offset": 0, "path": "cas/a" }]
+                        }))
+                        .unwrap(),
+                    )
+                }
+            }),
+        );
+
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let bad_srv = tokio::spawn(async move {
+            let _ = axum::serve(bad_listener, bad_app).await;
         });
 
-        let env = TestEnvironment::new().await;
-        let cache = ExtentMapCache::new();
-        let resource_path = "map:/pkg/1.0.0.json";
-        let spec = parse_map_path(resource_path).unwrap().unwrap();
-        let server_cfg = ServerConfig {
-            id: "map_srv".to_string(),
-            url: format!("http://{addr}"),
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good_listener.local_addr().unwrap();
+        let good_srv = tokio::spawn(async move {
+            let _ = axum::serve(good_listener, good_app).await;
+        });
+
+        let env = crate::tests::common::TestEnvironment::new().await;
+        let store = Arc::new(ExtentMapStore::new());
+        let bad_cfg = ServerConfig {
+            id: "bad".to_string(),
+            url: format!("http://{bad_addr}"),
             r#type: "direct".to_string(),
             ..Default::default()
         };
-        let server_impl = ServerImpl::new(&server_cfg).unwrap();
+        let bad_impl = ServerImpl::new(&bad_cfg).unwrap();
+        let good_cfg = ServerConfig {
+            id: "good".to_string(),
+            url: format!("http://{good_addr}"),
+            r#type: "direct".to_string(),
+            ..Default::default()
+        };
+        let good_impl = ServerImpl::new(&good_cfg).unwrap();
 
-        let map = cache
-            .get_or_probe_server_map(
-                &env.data_store,
-                "pkg_res",
-                "1.0.0",
-                "map_srv",
-                &server_cfg,
-                &server_impl,
-                resource_path,
-                &spec,
+        let t0 = Instant::now();
+        let mut bad_tasks = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let ds = env.app_context.data_store.clone();
+            let cfg = bad_cfg.clone();
+            let imp = bad_impl.clone();
+            bad_tasks.push(tokio::spawn(async move {
+                store
+                    .get_or_fetch(&ds, "pkg", "0.1.0", "bad", &cfg, &imp, "/0.1.0.json")
+                    .await
+            }));
+        }
+        // Launch good node fetch concurrently while bad node is stalled for 250ms
+        let good_task = {
+            let store = store.clone();
+            let ds = env.app_context.data_store.clone();
+            let cfg = good_cfg.clone();
+            let imp = good_impl.clone();
+            tokio::spawn(async move {
+                let res = store
+                    .get_or_fetch(&ds, "pkg", "0.1.0", "good", &cfg, &imp, "/0.1.0.json")
+                    .await;
+                (res, t0.elapsed())
+            })
+        };
+
+        let (recovered, good_elapsed) = good_task.await.unwrap();
+        assert!(recovered.is_some());
+        assert!(
+            good_elapsed < Duration::from_millis(180),
+            "healthy node must not wait on stalled peer ({good_elapsed:?})"
+        );
+        assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+
+        for t in bad_tasks {
+            assert!(t.await.unwrap().is_none());
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "8 concurrent failures must share one flight instead of stacking K*250ms"
+        );
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(store.inflight.len(), 0);
+
+        let (slice_path, ps, pe, total_sz) = store
+            .resolve_probe_slice(
+                &env.app_context.data_store,
+                "pkg",
+                "0.1.0",
+                "good",
+                &good_cfg,
+                &good_impl,
+                "map:/mirror/pack/0.1.0.json",
+                256,
             )
             .await
-            .unwrap()
-            .expect("manifest parsed");
-        assert_eq!(map.size, 8192);
-        assert_eq!(map.extents.len(), 2);
+            .unwrap();
+        assert_eq!(slice_path, "/mirror/pack/cas/a");
+        assert_eq!((ps, pe, total_sz), (0, 255, 1024));
 
-        let stored_srv = env
-            .data_store
-            .get_string(&extent_map_storage_key("map_srv", resource_path))
-            .await
-            .unwrap()
-            .expect("compact server entry stored");
-        assert!(
-            stored_srv.len() < 256,
-            "stored projection must omit bulky extra root keys, got len={}",
-            stored_srv.len()
-        );
-        assert!(!stored_srv.contains("installer_end"));
-        assert!(!stored_srv.contains("metadata"));
-
-        let cached_raw = cache
-            .get_cached_raw_version_bytes("pkg_res", "1.0.0")
-            .expect("raw bytes retained in L1 for version");
-        assert_eq!(cached_raw.len(), root_json.len());
-        assert_eq!(
-            cache.inflight.len(),
-            0,
-            "idle inflight mutexes must be pruned after completion"
-        );
-    }
-
-    #[test]
-    fn extent_map_enforces_32bit_limits_and_fragment_replacement_hygiene() {
-        let exact_4g = serde_json::json!({
-            "size": MAX_ADDRESSABLE_EXTENT_BYTES,
-            "extents": [{ "offset": 0, "len": MAX_ADDRESSABLE_EXTENT_BYTES, "path": "cas/full4g" }]
-        });
-        assert!(ExtentMap::parse_and_validate(exact_4g.to_string().as_bytes(), "/bgi").is_ok());
-
-        let over_size = serde_json::json!({
-            "size": MAX_ADDRESSABLE_EXTENT_BYTES + 1,
-            "extents": [{ "offset": 0, "len": 1024, "path": "cas/head" }]
-        });
-        assert!(ExtentMap::parse_and_validate(over_size.to_string().as_bytes(), "/bgi").is_err());
-
-        let over_phys = serde_json::json!({
-            "size": 4096,
-            "extents": [{ "offset": 0, "len": 4096, "phys_offset": MAX_ADDRESSABLE_EXTENT_BYTES - 2048, "path": "cas/head" }]
-        });
-        assert!(ExtentMap::parse_and_validate(over_phys.to_string().as_bytes(), "/bgi").is_err());
-
-        assert_eq!(
-            append_range_fragment("sftp://host:22/dir/cas/x#", "10-20"),
-            "sftp://host:22/dir/cas/x#range=10-20"
-        );
-        assert_eq!(
-            append_range_fragment("http3://host/cas/x#cert=aa&range=0-9", "10-20"),
-            "http3://host/cas/x#cert=aa&range=10-20"
-        );
+        bad_srv.abort();
+        good_srv.abort();
     }
 }

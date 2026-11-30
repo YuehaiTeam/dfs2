@@ -10,9 +10,9 @@ Status: implemented
 
 ## Decision
 
-调度惩罚由 `FlowPenalties` 表达，分 `banned` 与 `demoted` 两档。`banned` 节点照常入池但最低优先：poolize 先把候选池分成非 banned 与 banned 两段，第一阶段只在非 banned 节点中按层选点，行为与硬剔除完全一致（确定性避开失败节点）；仅当非 banned 节点全部不可用时才进入第二阶段兜底，按层回退尝试 banned 节点。兜底仍须通过健康检查与传输能力校验，`first_range_unsatisfiable`（416）依旧不跨协议降级，重试总次数仍由 `MAX_CHUNK_DOWNLOADS` 封顶。`demoted` 仍然进池，权重减半，下限 1。
+调度惩罚由 `FlowPenalties` 表达，分 `banned` 与 `demoted` 两档。`banned` 节点照常入池但最低优先：poolize 先把候选池分成非 banned 与 banned 两段，第一阶段只在非 banned 节点中按层选点，行为与硬剔除完全一致（确定性避开失败节点）；仅当非 banned 节点全部不可用时才进入第二阶段兜底，按层回退尝试 banned 节点。兜底仍须通过健康检查与传输能力校验，重试总次数仍由 `MAX_CHUNK_DOWNLOADS` 封顶。`demoted` 仍然进池，权重减半，下限 1。
 
-兜底是本设计后来修正的一处失误：最初 `banned` 在加池时直接跳过，单节点或小节点池拓扑下重试会把全部候选剔空，调度直接报 `NO_RES_AVAILABLE`——而这些节点往往并没有真坏，只是被同一会话的并发 chunk 占用或刚被换过一次。入池门禁（`server_passes_admission_gates`）因此只保留传输能力校验，不再丢弃 banned 节点。
+兜底是本设计后来修正的一处失误：最初 `banned` 在加池时直接跳过，单节点或小节点池拓扑下重试会把全部候选剔空，调度直接报 `NO_RES_AVAILABLE`——而这些节点往往并没有真坏，只是被同一会话的并发 chunk 占用或刚被换过一次。入池门禁（`server_passes_admission_gates`）因此只保留传输能力校验，不丢弃 banned 节点。
 
 分档依据是"这个节点是被换掉的，还是正在被使用的"。本次请求的 chunk 上签发过的节点全部进 `banned`——客户端就这个 chunk 又来要 URL，意味着上一个不好用。其它 chunk 上，除最近一次签发的节点外都进 `banned`（它们在那个 chunk 上已经被换掉了），最近一次签发的那个进 `demoted`（它正在服务，只是不该被再叠一份负载）。两个列表取交集时归入 `banned`，硬约束优先。
 

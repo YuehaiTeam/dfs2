@@ -7,60 +7,56 @@ pub mod metadata;
 pub mod schedule_override;
 pub mod sessions;
 
-// 解析range字符串为flowrunner的ranges格式
-// "0-" 或整个文件 -> None
-// "1024-2047" 等具体范围 -> Some(vec![(start, end)])
-pub fn parse_range_for_flow(range_str: &str) -> Option<Vec<(u32, u32)>> {
+// 校验并解析下载端点的 range 字符串：
+// - "0-" -> Ok(None)（整文件）
+// - "X-" (X > 0) -> Ok(Some(vec![(start, u32::MAX)]))
+// - "X-Y" (X <= Y) -> Ok(Some(vec![(start, end)]))
+// - 倒置区间或语法非法 -> Err(reason)
+pub fn parse_range_for_flow(range_str: &str) -> Result<Option<Vec<(u32, u32)>>, &'static str> {
     let parts: Vec<&str> = range_str.split('-').collect();
     if parts.len() != 2 {
-        return None;
+        return Err("Invalid range format");
     }
 
-    let start = parts[0].parse::<u32>().ok()?;
+    let start = parts[0]
+        .parse::<u32>()
+        .map_err(|_| "Invalid range format")?;
 
-    // 如果是 "0-" 格式（从开头到结尾），返回 None 表示整个文件
-    if parts[1].is_empty() && start == 0 {
-        return None;
+    if parts[1].is_empty() {
+        if start == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(vec![(start, u32::MAX)]));
     }
 
-    let end = if parts[1].is_empty() {
-        // 其他 "X-" 格式，表示从X到文件末尾
-        u32::MAX
-    } else {
-        parts[1].parse::<u32>().ok()?
-    };
-
+    let end = parts[1]
+        .parse::<u32>()
+        .map_err(|_| "Invalid range format")?;
     if start > end {
-        return None;
+        return Err("Invalid range bounds");
     }
 
-    Some(vec![(start, end)])
+    Ok(Some(vec![(start, end)]))
 }
 
 // 计算range覆盖的实际字节数
 pub fn calculate_actual_bytes_from_range(range_str: Option<&str>, full_file_size: u64) -> u64 {
-    if let Some(range_str) = range_str {
-        if let Some(ranges) = parse_range_for_flow(range_str) {
-            // 有具体range，计算range覆盖的字节数
-            ranges
+    match range_str {
+        None => full_file_size,
+        Some(range_str) => match parse_range_for_flow(range_str) {
+            Ok(None) => full_file_size,
+            Ok(Some(ranges)) => ranges
                 .iter()
                 .map(|(start, end)| {
                     if *end == u32::MAX {
-                        // "X-" 格式，从start到文件结尾
-                        full_file_size.saturating_sub(*start as u64)
+                        full_file_size.saturating_sub(u64::from(*start))
                     } else {
-                        // "X-Y" 格式，计算范围大小
-                        (*end as u64).saturating_sub(*start as u64) + 1
+                        u64::from(*end).saturating_sub(u64::from(*start)) + 1
                     }
                 })
-                .sum()
-        } else {
-            // parse_range_for_flow返回None表示整个文件("0-")
-            full_file_size
-        }
-    } else {
-        // 没有range参数，整个文件
-        full_file_size
+                .sum(),
+            Err(_) => 0,
+        },
     }
 }
 

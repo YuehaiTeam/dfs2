@@ -100,10 +100,6 @@ pub enum DfsError {
     #[error("Invalid input: {field} - {reason}")]
     InvalidInput { field: String, reason: String },
 
-    /// 请求字节范围无法在单个物理对象内满足（HTTP 416，固定以 `ERR_RANGE_NOT_SATISFIABLE:` 开头）
-    #[error("{message}")]
-    RangeNotSatisfiable { message: String },
-
     /// 无效配置错误
     #[error("Invalid configuration:  {reason}")]
     InvalidConfig { reason: String },
@@ -115,6 +111,10 @@ pub enum DfsError {
     /// 下载不被允许错误
     #[error("Download not allowed for resource '{resource_id}': {reason}")]
     DownloadNotAllowed { resource_id: String, reason: String },
+
+    /// 请求字节范围不可满足（如跨 `map:` 分片边界或落入未映射空隙）
+    #[error("ERR_RANGE_NOT_SATISFIABLE: {reason}")]
+    RangeNotSatisfiable { reason: String },
 }
 
 /// 便捷的结果类型别名
@@ -221,17 +221,6 @@ impl DfsError {
         }
     }
 
-    /// 创建不可满足范围错误（HTTP 416）
-    pub fn range_not_satisfiable<S: Into<String>>(message: S) -> Self {
-        let msg = message.into();
-        let message = if msg.starts_with("ERR_RANGE_NOT_SATISFIABLE:") {
-            msg
-        } else {
-            format!("ERR_RANGE_NOT_SATISFIABLE: {msg}")
-        };
-        Self::RangeNotSatisfiable { message }
-    }
-
     /// 创建无效配置错误
     pub fn invalid_config<S: Into<String>>(reason: S) -> Self {
         Self::InvalidConfig {
@@ -258,6 +247,13 @@ impl DfsError {
         }
     }
 
+    /// 创建字节范围不可满足错误（HTTP 416）
+    pub fn range_not_satisfiable<S: Into<String>>(reason: S) -> Self {
+        Self::RangeNotSatisfiable {
+            reason: reason.into(),
+        }
+    }
+
     /// 获取错误的 HTTP 状态码
     pub fn http_status_code(&self) -> u16 {
         match self {
@@ -277,11 +273,11 @@ impl DfsError {
             Self::InvalidInput { .. } => 400,
             Self::InvalidConfig { .. } => 400,
 
-            Self::RangeNotSatisfiable { .. } => 416,
-
             Self::ChallengeVerificationFailed { .. } => 402,
 
             Self::Timeout { .. } => 408,
+
+            Self::RangeNotSatisfiable { .. } => 416,
 
             Self::ServerUnavailable { .. }
             | Self::ServerNotFound { .. }
@@ -341,7 +337,9 @@ impl DfsError {
 
             Self::DownloadNotAllowed { .. } => "download",
 
-            Self::InvalidInput { .. } | Self::RangeNotSatisfiable { .. } => "input",
+            Self::RangeNotSatisfiable { .. } => "range",
+
+            Self::InvalidInput { .. } => "input",
 
             Self::InvalidConfig { .. } => "config",
 

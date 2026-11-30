@@ -7,6 +7,7 @@ use crate::{
         FlowTarget, PluginMetadata,
     },
     modules::{
+        extent_map::ExtentMapStore,
         external::geolocation,
         flow::{
             FlowComp, FlowCond, FlowItem, FlowMode, FlowUse, ResourcePattern, SpeedTarget,
@@ -71,7 +72,7 @@ pub struct FlowService {
     bandwidth_cache: crate::services::BandwidthCacheService,
     resource_service: crate::services::ResourceService,
     version_file_service: VersionFileService,
-    extent_map_cache: crate::modules::extent_map::ExtentMapCache,
+    extent_maps: ExtentMapStore,
     metrics: Option<Arc<Metrics>>,
 }
 
@@ -98,13 +99,21 @@ impl FlowService {
             bandwidth_cache,
             resource_service,
             version_file_service,
-            extent_map_cache: crate::modules::extent_map::ExtentMapCache::new(),
+            extent_maps: ExtentMapStore::new(),
             metrics,
         }
     }
 
-    pub fn extent_map_cache(&self) -> &crate::modules::extent_map::ExtentMapCache {
-        &self.extent_map_cache
+    pub fn extent_maps(&self) -> &ExtentMapStore {
+        &self.extent_maps
+    }
+
+    pub fn data_store(&self) -> &DataStore {
+        &self.data_store
+    }
+
+    pub fn resource_service(&self) -> &crate::services::ResourceService {
+        &self.resource_service
     }
 
     /// 客户端选点返回 `NO_RES_AVAILABLE` 时按资源计数。
@@ -140,8 +149,6 @@ impl FlowService {
         penalties: FlowPenalties,
         session: Option<&crate::models::Session>,
     ) -> DfsResult<FlowResult> {
-        self.validate_map_target_upfront(target, options).await?;
-
         if !context.internal
             && let Some(binding) = schedule_override::lookup_override(
                 &self.data_store,
@@ -155,6 +162,8 @@ impl FlowService {
                 .execute_forced_override(&binding, target, context, options)
                 .await;
         }
+
+        self.validate_map_target_upfront(target, options).await?;
 
         let mut server_pool = Vec::new();
         let mut plugin_server_mapping = HashMap::new();
@@ -259,7 +268,7 @@ impl FlowService {
         );
 
         let server = (binding.target_node.clone(), 1);
-        if !self.is_server_healthy(&server, target).await? {
+        if !self.is_server_healthy(&server, target, options).await? {
             return Err(DfsError::server_unavailable(&binding.target_node));
         }
 
@@ -420,10 +429,10 @@ impl FlowService {
             }
         });
 
-        // phase 1: deterministic avoidance — select among non-banned candidates
-        // exactly as before; phase 2 (last resort): only when no non-banned
-        // server is usable do banned entries get a chance, so a single-server
-        // or fully banned pool degrades instead of failing NO_RES_AVAILABLE
+        // phase 1: deterministic avoidance — select among non-banned candidates;
+        // phase 2 (last resort): only when no non-banned server is usable do
+        // banned entries get a chance, so a single-server or fully banned pool
+        // degrades instead of failing NO_RES_AVAILABLE
         if let Some(selected) = self
             .select_within_pool(
                 pool,
@@ -484,8 +493,6 @@ impl FlowService {
         tiers.sort_unstable();
         tiers.dedup();
 
-        let mut first_range_unsatisfiable: Option<DfsError> = None;
-
         for tier in &tiers {
             let mut tier_pool: Vec<(String, u32)> = pool
                 .iter()
@@ -493,39 +500,18 @@ impl FlowService {
                 .cloned()
                 .collect();
 
-            if first_range_unsatisfiable.is_some() {
-                tier_pool.retain(|(name, _)| {
-                    let server_id = Self::pool_entry_server_id(name, plugin_server_mapping);
-                    self.server_uses_map_for_target(server_id, target)
-                });
-                if tier_pool.is_empty() {
-                    continue;
-                }
-            }
-
-            match self
+            if let Some((server_id, weight)) = self
                 .select_healthy_from_pool(&mut tier_pool, target, context, options)
-                .await
+                .await?
             {
-                Ok(Some((server_id, weight))) => {
-                    debug!(server = %server_id, tier, "Selected server from tier");
-                    // tier_pool 此时只剩最终 URL，由它替换整个池子
-                    *pool = tier_pool;
-                    return Ok(Some(Poolized {
-                        server_id,
-                        weight,
-                        tier: *tier,
-                    }));
-                }
-                Ok(None) => {}
-                Err(err @ DfsError::RangeNotSatisfiable { .. }) => {
-                    if first_range_unsatisfiable.is_none() {
-                        first_range_unsatisfiable = Some(err);
-                    }
-                }
-                Err(err) => {
-                    return Err(err);
-                }
+                debug!(server = %server_id, tier, "Selected server from tier");
+                // tier_pool 此时只剩最终 URL，由它替换整个池子
+                *pool = tier_pool;
+                return Ok(Some(Poolized {
+                    server_id,
+                    weight,
+                    tier: *tier,
+                }));
             }
 
             // 降级本身值得注意：它意味着一整层当前没有可用节点
@@ -533,11 +519,6 @@ impl FlowService {
                 "Tier {} has no usable server; falling through (tiers in pool: {:?})",
                 tier, tiers
             );
-        }
-
-        if let Some(err) = first_range_unsatisfiable {
-            pool.clear();
-            return Err(err);
         }
 
         // 调用方以空池判定 NO_RES_AVAILABLE，池里若留着未解析的节点名会被当成 URL 返回
@@ -555,8 +536,6 @@ impl FlowService {
         context: &FlowContext,
         options: &FlowOptions,
     ) -> DfsResult<Option<(String, u32)>> {
-        let mut first_range_unsatisfiable: Option<DfsError> = None;
-
         while !pool.is_empty() {
             let selected_server = match self.weighted_random_selection(pool) {
                 Ok(selected) => selected,
@@ -564,46 +543,23 @@ impl FlowService {
                     // 权重全零属于配置意图（整层禁用），不是错误
                     debug!("No selectable server in this tier: {}", e);
                     pool.clear();
-                    if let Some(err) = first_range_unsatisfiable {
-                        return Err(err);
-                    }
                     return Ok(None);
                 }
             };
 
-            if first_range_unsatisfiable.is_some()
-                && !self.server_uses_map_for_target(&selected_server.0, target)
+            if self
+                .is_server_healthy(&selected_server, target, options)
+                .await?
             {
-                pool.retain(|x| x.0 != selected_server.0);
-                continue;
+                let url = self
+                    .generate_server_url(&selected_server, target, context, options)
+                    .await?;
+                pool.clear();
+                pool.push((url, selected_server.1));
+                return Ok(Some(selected_server));
             }
 
-            match self.is_server_healthy(&selected_server, target).await {
-                Ok(true) => {
-                    let url = self
-                        .generate_server_url(&selected_server, target, context, options)
-                        .await?;
-                    pool.clear();
-                    pool.push((url, selected_server.1));
-                    return Ok(Some(selected_server));
-                }
-                Ok(false) => {
-                    pool.retain(|x| x.0 != selected_server.0);
-                }
-                Err(err @ DfsError::RangeNotSatisfiable { .. }) => {
-                    if first_range_unsatisfiable.is_none() {
-                        first_range_unsatisfiable = Some(err);
-                    }
-                    pool.retain(|x| x.0 != selected_server.0);
-                }
-                Err(err) => {
-                    return Err(err);
-                }
-            }
-        }
-
-        if let Some(err) = first_range_unsatisfiable {
-            return Err(err);
+            pool.retain(|x| x.0 != selected_server.0);
         }
 
         Ok(None)
@@ -870,21 +826,11 @@ impl FlowService {
             }
             FlowCond::ServerBwMinutes(server_id, minutes, comp, limit) => {
                 // 服务器分钟级流量限制检查：使用缓存服务
-                let current_usage = match self
+                let current_usage = self
                     .bandwidth_cache
                     .get_server_minutes_bandwidth(server_id, *minutes)
                     .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        warn!(
-                            server = %server_id,
-                            minutes,
-                            "Failed to read minute bandwidth for flow condition ({err}); defaulting to 0"
-                        );
-                        0
-                    }
-                };
+                    .unwrap_or(0);
 
                 let limit_bytes = limit.bytes() as u64;
                 Ok(comp.matches(current_usage, limit_bytes))
@@ -896,21 +842,11 @@ impl FlowService {
                     }
                     SpeedTarget::Server(server_id) => server_id.as_str(),
                 };
-                let (total_bytes, elapsed_secs) = match self
+                let (total_bytes, elapsed_secs) = self
                     .bandwidth_cache
                     .get_rate_window_stats(target_key, *minutes)
                     .await
-                {
-                    Ok(stats) => stats,
-                    Err(err) => {
-                        warn!(
-                            target = %target_key,
-                            minutes,
-                            "Failed to read speed window stats for flow condition ({err}); defaulting to 0"
-                        );
-                        (0, (*minutes as u64).max(1) * 60)
-                    }
-                };
+                    .unwrap_or((0, (*minutes as u64).max(1) * 60));
 
                 let actual_bits = (total_bytes as u128) * 8;
                 let threshold_bits = (rate.bits_per_sec() as u128) * (elapsed_secs as u128);
@@ -1110,7 +1046,7 @@ impl FlowService {
         }
     }
 
-    /// 权重随机选择（以 `u64` 求和避免多个大权重或 `+N` 累加溢出 `u32`）
+    /// 权重随机选择
     fn weighted_random_selection(&self, pool: &[(String, u32)]) -> DfsResult<(String, u32)> {
         let total_weight: u64 = pool.iter().map(|(_, weight)| u64::from(*weight)).sum();
         if total_weight == 0 {
@@ -1125,34 +1061,84 @@ impl FlowService {
         // 抽样区间是半开的 [0, total)，比较必须同为严格小于：写成 `<=` 会让每个条目多占一格，
         // 权重 0 的条目变得可选（`server x 0` 本意是禁用），且靠前的条目被系统性偏向。
         for (server_id, weight) in pool.iter() {
-            let weight_u64 = u64::from(*weight);
-            if random_weight < weight_u64 {
+            let w = u64::from(*weight);
+            if random_weight < w {
                 return Ok((server_id.clone(), *weight));
             }
-            random_weight -= weight_u64;
+            random_weight -= w;
         }
 
         // 不应该到达这里
         Err(DfsError::internal_error("Weighted selection failed"))
     }
 
-    fn server_uses_map_for_target(&self, server_id: &str, target: &FlowTarget) -> bool {
-        let config = self.shared_config.load();
-        let Some(res) = config.get_resource(&target.resource_id) else {
-            return false;
+    /// 对启用 `map:` 的资源在入池前做零源站请求的前置区间校验：
+    /// 形态非法（开放区间、多段区间、`start > end` 或整文件区间模式）恒零源站请求返回 `416`；
+    /// 已缓存（进程内或共享 Redis 投影）清单确认跨段、空隙或越界时，最多一次 Redis 读、零源站请求返回 `416`；
+    /// 缓存全冷时不做前置区间裁决，若后续抽中 `map:` 节点由其取回清单后裁决，若抽中非 `map:` 兜底源则按整文件区间服务。
+    async fn validate_map_target_upfront(
+        &self,
+        target: &FlowTarget,
+        options: &FlowOptions,
+    ) -> DfsResult<()> {
+        if options.raw_manifest || target.sub_path.is_some() {
+            return Ok(());
+        }
+        let effective_version = {
+            let config = self.shared_config.load();
+            let Some(resource) = config.get_resource(&target.resource_id) else {
+                return Ok(());
+            };
+            let ver = if target.version.is_empty() {
+                match self
+                    .resource_service
+                    .get_effective_version(&target.resource_id)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                target.version.clone()
+            };
+            if !crate::services::resource_service::resource_uses_map_for_version(resource, &ver) {
+                return Ok(());
+            }
+            ver
         };
-        let ver = if target.version.is_empty() {
-            res.latest.as_str()
-        } else {
-            target.version.as_str()
-        };
-        crate::services::resource_service::version_path_for_resource(
-            res,
-            ver,
-            Some(server_id),
-            target.sub_path.as_deref(),
-        )
-        .is_some_and(|p| crate::modules::extent_map::is_map_path(&p))
+
+        if options.cdn_full_range {
+            return Err(DfsError::range_not_satisfiable(
+                "full-file range mode is not supported on map resources",
+            ));
+        }
+        match target.ranges.as_deref() {
+            None | Some([]) => {
+                return Err(DfsError::range_not_satisfiable(
+                    "open or empty range is not satisfiable on map resources",
+                ));
+            }
+            Some([(start, end)]) if start > end => {
+                return Err(DfsError::range_not_satisfiable(format!(
+                    "invalid range {start}-{end}"
+                )));
+            }
+            Some([_]) => {}
+            Some(_) => {
+                return Err(DfsError::range_not_satisfiable(
+                    "multipart ranges are not supported on map resources",
+                ));
+            }
+        }
+
+        if let Some(manifest) = self
+            .extent_maps
+            .get_cached(&self.data_store, &target.resource_id, &effective_version)
+            .await
+        {
+            manifest.resolve_target_ranges(target.ranges.as_deref(), false, "/")?;
+        }
+        Ok(())
     }
 
     /// 检查服务器健康状态
@@ -1160,6 +1146,7 @@ impl FlowService {
         &self,
         server: &(String, u32),
         target: &FlowTarget,
+        options: &FlowOptions,
     ) -> DfsResult<bool> {
         let config = self.shared_config.load();
         if let (Some(server_impl), Some(server_config)) =
@@ -1188,10 +1175,12 @@ impl FlowService {
                     DfsError::path_not_found(&validated_resource_id, &effective_version)
                 })?;
 
+            let probe_path = crate::modules::extent_map::strip_map_prefix(&resource_path);
+
             // 后台普查每 180s 实测一次节点级健康路径并把结论写进存储（TTL 300s）。节点已被判为
             // 离线时不必再对新资源/新版本逐路径探测：结论一样，代价是每个新路径一次超时。
             if let Some(node_health_path) = server_config.node_health_path()
-                && node_health_path != resource_path
+                && node_health_path != probe_path
                 && let Ok(Some(node_health)) = self
                     .data_store
                     .get_health_info(&server.0, node_health_path)
@@ -1222,66 +1211,50 @@ impl FlowService {
                 }
             }
 
-            if let Some(Ok(spec)) = crate::modules::extent_map::parse_map_path(&resource_path) {
-                let maybe_map = self
-                    .extent_map_cache
-                    .get_or_probe_server_map(
+            if crate::modules::extent_map::is_map_path(&resource_path) {
+                let spec = crate::modules::extent_map::parse_map_path(&resource_path).map_err(
+                    |reason| {
+                        DfsError::invalid_config(format!(
+                            "invalid map path '{resource_path}': {reason}"
+                        ))
+                    },
+                )?;
+                if !server_impl
+                    .is_alive(
+                        &server.0,
+                        server_config,
+                        &spec.manifest_path,
+                        Some(&self.data_store),
+                    )
+                    .await
+                {
+                    return Ok(false);
+                }
+                if options.raw_manifest {
+                    return Ok(true);
+                }
+                let Some(manifest) = self
+                    .extent_maps
+                    .get_or_fetch(
                         &self.data_store,
                         &validated_resource_id,
                         &effective_version,
                         &server.0,
                         server_config,
                         server_impl,
-                        &resource_path,
-                        &spec,
+                        &spec.manifest_path,
                     )
                     .await
-                    .map_err(DfsError::internal_error)?;
-
-                let Some(extent_map) = maybe_map else {
+                else {
                     return Ok(false);
                 };
-
-                extent_map
-                    .resolve_target_ranges(target.ranges.as_deref(), false)
-                    .map_err(|e| DfsError::range_not_satisfiable(e.to_string()))?;
-
+                manifest.resolve_target_ranges(
+                    target.ranges.as_deref(),
+                    options.cdn_full_range,
+                    &spec.base_dir,
+                )?;
                 return Ok(true);
-            } else if let Some(Err(reason)) =
-                crate::modules::extent_map::parse_map_path(&resource_path)
-            {
-                return Err(DfsError::invalid_config(format!(
-                    "Invalid map path '{resource_path}': {reason}"
-                )));
             }
-
-            let sample_map_base_dir = config
-                .get_resource(&validated_resource_id)
-                .and_then(|res| res.map_base_dir_for_version(&effective_version));
-            drop(config);
-
-            if let Some(base_dir) = sample_map_base_dir
-                && let Some(known_map) = self
-                    .extent_map_cache
-                    .get_known_version_map(
-                        &self.data_store,
-                        &validated_resource_id,
-                        &effective_version,
-                        &base_dir,
-                    )
-                    .await
-            {
-                known_map
-                    .resolve_target_ranges(target.ranges.as_deref(), false)
-                    .map_err(|e| DfsError::range_not_satisfiable(e.to_string()))?;
-            }
-
-            let config = self.shared_config.load();
-            let (Some(server_impl), Some(server_config)) =
-                (config.get_server(&server.0), config.servers.get(&server.0))
-            else {
-                return Ok(false);
-            };
 
             Ok(server_impl
                 .is_alive(
@@ -1296,73 +1269,6 @@ impl FlowService {
         }
     }
 
-    async fn validate_map_target_upfront(
-        &self,
-        target: &FlowTarget,
-        options: &FlowOptions,
-    ) -> DfsResult<()> {
-        let has_any_map = {
-            let config = self.shared_config.load();
-            config
-                .get_resource(&target.resource_id)
-                .is_some_and(|r| r.has_map_paths())
-        };
-        if !has_any_map {
-            return Ok(());
-        }
-
-        let effective_version = if target.version.is_empty() {
-            self.resource_service
-                .get_effective_version(&target.resource_id)
-                .await?
-        } else {
-            target.version.clone()
-        };
-
-        let version_uses_map = {
-            let config = self.shared_config.load();
-            config
-                .get_resource(&target.resource_id)
-                .and_then(|res| res.map_base_dir_for_version(&effective_version))
-                .is_some()
-        };
-        if !version_uses_map {
-            return Ok(());
-        }
-
-        if options.cdn_full_range {
-            return Err(DfsError::range_not_satisfiable(
-                crate::modules::extent_map::UnmergeableError::EmptyOrOpenRange.to_string(),
-            ));
-        }
-        let Some(ranges) = target.ranges.as_deref() else {
-            return Err(DfsError::range_not_satisfiable(
-                crate::modules::extent_map::UnmergeableError::EmptyOrOpenRange.to_string(),
-            ));
-        };
-        if ranges.is_empty() {
-            return Err(DfsError::range_not_satisfiable(
-                crate::modules::extent_map::UnmergeableError::EmptyOrOpenRange.to_string(),
-            ));
-        }
-        if ranges.len() > 1 {
-            return Err(DfsError::range_not_satisfiable(
-                crate::modules::extent_map::UnmergeableError::MultipartRange.to_string(),
-            ));
-        }
-        if ranges[0].0 > ranges[0].1 {
-            return Err(DfsError::range_not_satisfiable(
-                crate::modules::extent_map::UnmergeableError::InvalidBounds {
-                    start: u64::from(ranges[0].0),
-                    end: u64::from(ranges[0].1),
-                }
-                .to_string(),
-            ));
-        }
-
-        Ok(())
-    }
-
     /// 生成服务器URL
     async fn generate_server_url(
         &self,
@@ -1371,116 +1277,100 @@ impl FlowService {
         context: &FlowContext,
         options: &FlowOptions,
     ) -> DfsResult<String> {
-        let effective_version = if target.version.is_empty() {
-            self.resource_service
-                .get_effective_version(&target.resource_id)
-                .await?
-        } else {
-            target.version.clone()
-        };
+        let (validated_resource_id, effective_version) = self
+            .resource_service
+            .validate_resource_and_version(
+                &target.resource_id,
+                &target.version,
+                target.sub_path.as_deref(),
+            )
+            .await?;
 
         let config = self.shared_config.load();
         if let Some(server_impl) = config.get_server(&server.0) {
             let resource = config
-                .get_resource(&target.resource_id)
-                .ok_or_else(|| DfsError::resource_not_found(&target.resource_id))?;
+                .get_resource(&validated_resource_id)
+                .ok_or_else(|| DfsError::resource_not_found(&validated_resource_id))?;
 
-            let url_path = crate::services::resource_service::version_path_for_resource(
+            let raw_path = crate::services::resource_service::version_path_for_resource(
                 resource,
                 &effective_version,
                 Some(&server.0),
                 target.sub_path.as_deref(),
             )
-            .ok_or_else(|| DfsError::path_not_found(&target.resource_id, &effective_version))?;
+            .ok_or_else(|| DfsError::path_not_found(&validated_resource_id, &effective_version))?;
 
-            if let Some(spec_res) = crate::modules::extent_map::parse_map_path(&url_path) {
-                let spec = spec_res.map_err(|reason| {
-                    DfsError::invalid_config(format!("Invalid map path '{url_path}': {reason}"))
-                })?;
-                let server_config = config
-                    .servers
-                    .get(&server.0)
-                    .ok_or_else(|| DfsError::server_unavailable(&server.0))?;
+            let (sign_path, sign_ranges, fragment_range) =
+                if crate::modules::extent_map::is_map_path(&raw_path) {
+                    let spec = crate::modules::extent_map::parse_map_path(&raw_path).map_err(
+                        |reason| {
+                            DfsError::invalid_config(format!(
+                                "invalid map path '{raw_path}': {reason}"
+                            ))
+                        },
+                    )?;
+                    if options.raw_manifest {
+                        (spec.manifest_path, None, None)
+                    } else {
+                        let server_config = config
+                            .servers
+                            .get(&server.0)
+                            .ok_or_else(|| DfsError::server_unavailable(&server.0))?;
+                        let manifest = self
+                            .extent_maps
+                            .get_or_fetch(
+                                &self.data_store,
+                                &validated_resource_id,
+                                &effective_version,
+                                &server.0,
+                                server_config,
+                                server_impl,
+                                &spec.manifest_path,
+                            )
+                            .await
+                            .ok_or_else(|| DfsError::server_unavailable(&server.0))?;
+                        let slice = manifest.resolve_target_ranges(
+                            target.ranges.as_deref(),
+                            options.cdn_full_range,
+                            &spec.base_dir,
+                        )?;
+                        (
+                            slice.object_path,
+                            slice.sign_ranges,
+                            Some(slice.fragment_range),
+                        )
+                    }
+                } else {
+                    let url_ranges = if options.cdn_full_range {
+                        None
+                    } else {
+                        target.ranges.clone()
+                    };
+                    (raw_path, url_ranges, None)
+                };
 
-                let extent_map = self
-                    .extent_map_cache
-                    .get_or_probe_server_map(
-                        &self.data_store,
-                        &target.resource_id,
-                        &effective_version,
-                        &server.0,
-                        server_config,
-                        server_impl,
-                        &url_path,
-                        &spec,
-                    )
-                    .await
-                    .map_err(DfsError::internal_error)?
-                    .ok_or_else(|| DfsError::server_unavailable(&server.0))?;
-
-                let resolved = extent_map
-                    .resolve_target_ranges(target.ranges.as_deref(), options.cdn_full_range)
-                    .map_err(|e| DfsError::range_not_satisfiable(e.to_string()))?;
-
-                let sign_ranges = resolved.sign_range.map(|r| vec![r]);
-                let url = server_impl
-                    .url(
-                        &resolved.phys_path,
-                        sign_ranges,
-                        context.session_id.as_deref(),
-                        Some(&self.data_store),
-                    )
-                    .await
-                    .map_err(|e| DfsError::internal_error(format!("URL generation failed: {e}")))?;
-
-                let health_info = self
-                    .data_store
-                    .get_health_info(&server.0, &url_path)
-                    .await
-                    .ok()
-                    .flatten();
-                let rewritten = capabilities::rewrite_url(
-                    &url,
-                    server_config,
-                    health_info.as_ref(),
-                    &context.capabilities,
-                )?;
-                return Ok(crate::modules::extent_map::append_range_fragment(
-                    &rewritten,
-                    &resolved.fragment_range,
-                ));
-            }
-
-            let url_ranges = if options.cdn_full_range {
-                None
-            } else {
-                target.ranges.clone()
-            };
-
-            let url = server_impl
+            let mut url = server_impl
                 .url(
-                    &url_path,
-                    url_ranges,
+                    &sign_path,
+                    sign_ranges,
                     context.session_id.as_deref(),
                     Some(&self.data_store),
                 )
                 .await
                 .map_err(|e| DfsError::internal_error(format!("URL generation failed: {e}")))?;
 
-            // Apply transport URL rewrite if applicable
             if let Some(server_config) = config.servers.get(&server.0) {
-                let health_info = self
-                    .data_store
-                    .get_health_info(&server.0, &url_path)
-                    .await
-                    .ok()
-                    .flatten();
-                return capabilities::rewrite_url(
+                let health_info = self.get_health_info_for_server(&server.0, target).await;
+                url = capabilities::rewrite_url(
                     &url,
                     server_config,
                     health_info.as_ref(),
                     &context.capabilities,
-                );
+                )?;
+            }
+
+            if let Some(frag) = fragment_range {
+                url = crate::modules::extent_map::append_range_fragment(&url, &frag);
             }
 
             Ok(url)
@@ -1508,244 +1398,13 @@ impl FlowService {
             &effective_version,
             Some(server_id),
             target.sub_path.as_deref(),
-        );
-        if let Some(resource_path) = path {
-            self.data_store
-                .get_health_info(server_id, &resource_path)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        }
-    }
-
-    /// Probes the highest-priority healthy server for `(resid, version)` under internal flow
-    /// evaluation and, if that server uses a `map:` manifest, returns the raw manifest JSON bytes.
-    pub async fn try_fetch_mapped_manifest_bytes(
-        &self,
-        resid: &str,
-        version: &str,
-        sub_path: Option<&str>,
-    ) -> Option<bytes::Bytes> {
-        if sub_path.is_some() {
-            return None;
-        }
-
-        let effective_version = if version.is_empty() {
-            self.resource_service
-                .get_effective_version(resid)
-                .await
-                .ok()?
-        } else {
-            version.to_string()
-        };
-
-        let (flow_items, egress_ip, has_map) = {
-            let config = self.shared_config.load();
-            let resource = config.get_resource(resid)?;
-            (
-                resource.flow.clone(),
-                config.internal.egress_ip(),
-                resource.has_map_paths(),
-            )
-        };
-        if !has_map {
-            return None;
-        }
-
-        if let Some(raw) = self
-            .extent_map_cache
-            .get_cached_raw_version_bytes(resid, &effective_version)
-        {
-            return Some(raw);
-        }
-
-        let target = FlowTarget {
-            resource_id: resid.to_string(),
-            version: effective_version.clone(),
-            sub_path: None,
-            file_size: None,
-            ranges: None,
-        };
-        let context = FlowContext::internal(egress_ip);
-        let penalties = FlowPenalties::default();
-
-        let mut pool: Vec<(String, u32)> = Vec::new();
-        let mut tier_mapping: HashMap<String, u32> = HashMap::new();
-        let mut plugin_server_mapping: HashMap<String, (Option<String>, bool)> = HashMap::new();
-        let mut ended_tiers: HashSet<u32> = HashSet::new();
-        let options = FlowOptions {
-            cdn_full_range: false,
-        };
-
-        for item in &flow_items {
-            if ended_tiers.contains(&item.tier) || item.r#use.is_empty() {
-                continue;
-            }
-            let should_exec = if item.rules.is_empty() {
-                true
-            } else {
-                match self
-                    .evaluate_flow_rules(&item.rules, &item.mode, &target, &context)
-                    .await
-                {
-                    Ok(matched) => matched,
-                    Err(err) => {
-                        warn!(
-                            resource = %resid,
-                            version = %effective_version,
-                            "Failed to evaluate flow rule during manifest probe ({err}); skipping item"
-                        );
-                        false
-                    }
-                }
-            };
-            if !should_exec {
-                continue;
-            }
-            let mut end_flow = false;
-            for op in &item.r#use {
-                match op {
-                    FlowUse::Break => {
-                        end_flow = true;
-                        break;
-                    }
-                    FlowUse::Continue => {
-                        ended_tiers.insert(item.tier);
-                        break;
-                    }
-                    FlowUse::Clear => {
-                        pool.clear();
-                        tier_mapping.clear();
-                        plugin_server_mapping.clear();
-                    }
-                    FlowUse::Server { id, weight } => {
-                        self.apply_server_op(
-                            &mut pool,
-                            &mut tier_mapping,
-                            id,
-                            ServerOp::Set(*weight),
-                            item.tier,
-                            &penalties,
-                            &context,
-                        );
-                    }
-                    FlowUse::ServerDelta { id, delta } => {
-                        let sop = match *delta {
-                            WeightDelta::Add(n) => ServerOp::Add(n),
-                            WeightDelta::Sub(n) => ServerOp::Sub(n),
-                        };
-                        self.apply_server_op(
-                            &mut pool,
-                            &mut tier_mapping,
-                            id,
-                            sop,
-                            item.tier,
-                            &penalties,
-                            &context,
-                        );
-                    }
-                    FlowUse::Plugin { id, indirect } => {
-                        let flow_context = FlowJsContext {
-                            target: target.clone(),
-                            context: context.clone(),
-                            options: options.clone(),
-                            session: None,
-                        };
-                        if let Ok(result) = self
-                            .execute_plugin(id, indirect, pool.clone(), &flow_context)
-                            .await
-                            && self
-                                .process_plugin_result(
-                                    result,
-                                    &mut pool,
-                                    &mut plugin_server_mapping,
-                                    &context.capabilities,
-                                )
-                                .is_ok()
-                        {
-                            for (name, _) in pool.iter() {
-                                Self::record_pool_entry_tier(&mut tier_mapping, name, item.tier);
-                            }
-                        }
-                    }
-                    FlowUse::Poolize => {}
-                }
-            }
-            if end_flow {
-                break;
-            }
-        }
-
-        let mut tiers: Vec<u32> = pool
-            .iter()
-            .map(|(name, _)| Self::pool_entry_tier(name, &tier_mapping))
-            .collect();
-        tiers.sort_unstable();
-        tiers.dedup();
-
-        for tier in tiers {
-            let mut tier_pool: Vec<(String, u32)> = pool
-                .iter()
-                .filter(|(name, _)| Self::pool_entry_tier(name, &tier_mapping) == tier)
-                .cloned()
-                .collect();
-
-            while !tier_pool.is_empty() {
-                let Ok((entry_name, _)) = self.weighted_random_selection(&tier_pool) else {
-                    break;
-                };
-                tier_pool.retain(|(id, _)| id != &entry_name);
-                let server_id = Self::pool_entry_server_id(&entry_name, &plugin_server_mapping);
-
-                let (server_cfg, server_impl, url_path) = {
-                    let config = self.shared_config.load();
-                    let Some(scfg) = config.servers.get(server_id).cloned() else {
-                        continue;
-                    };
-                    let Some(simpl) = config.get_server(server_id).cloned() else {
-                        continue;
-                    };
-                    let res = config.get_resource(resid)?;
-                    let Some(upath) = crate::services::resource_service::version_path_for_resource(
-                        res,
-                        &effective_version,
-                        Some(server_id),
-                        None,
-                    ) else {
-                        continue;
-                    };
-                    (scfg, simpl, upath)
-                };
-
-                if let Some(Ok(spec)) = crate::modules::extent_map::parse_map_path(&url_path) {
-                    if let Ok(Some(bytes)) = self
-                        .extent_map_cache
-                        .probe_server_manifest_bytes(
-                            &self.data_store,
-                            resid,
-                            &effective_version,
-                            server_id,
-                            &server_cfg,
-                            &server_impl,
-                            &url_path,
-                            &spec,
-                        )
-                        .await
-                    {
-                        return Some(bytes);
-                    }
-                } else if server_impl
-                    .is_alive(server_id, &server_cfg, &url_path, Some(&self.data_store))
-                    .await
-                {
-                    return None;
-                }
-            }
-        }
-
-        None
+        )?;
+        let health_path = crate::modules::extent_map::strip_map_prefix(&path);
+        self.data_store
+            .get_health_info(server_id, &health_path)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -1790,6 +1449,7 @@ mod tests {
 
         let options = FlowOptions {
             cdn_full_range: false,
+            raw_manifest: false,
         };
 
         (target, context, options)
@@ -3459,8 +3119,8 @@ mod tests {
             .await
             .unwrap();
 
-        // banned nodes are no longer dropped at admission: they stay in the
-        // pool so poolize can fall back to them when nothing else is usable
+        // banned nodes stay in the pool at admission so poolize can fall back
+        // to them when nothing else is usable
         assert_eq!(
             pool.len(),
             2,
@@ -4610,6 +4270,7 @@ mod tests {
         };
         let options = FlowOptions {
             cdn_full_range: false,
+            raw_manifest: false,
         };
 
         let flow_items = vec![FlowItem {
@@ -4677,6 +4338,7 @@ mod tests {
         };
         let options = FlowOptions {
             cdn_full_range: false,
+            raw_manifest: false,
         };
 
         let flow_items = vec![FlowItem {
@@ -5100,7 +4762,12 @@ mod tests {
         );
         assert_eq!(tier_mapping.get("fallback_srv"), Some(&1));
 
-        // `clear` 同步重置 `tier_mapping`，后续在更低优先层重填时归属新层
+        // `clear` 同步重置 `tier_mapping` 与先前选点，后续在更低优先层重填时归属新层
+        selection = Some(Poolized {
+            server_id: "node_a".to_string(),
+            weight: 8,
+            tier: 0,
+        });
         for (tier, r#use) in [
             (0u32, vec![FlowUse::Clear]),
             (3, vec!["server cdn_a 4".parse().unwrap()]),
@@ -5130,6 +4797,7 @@ mod tests {
         }
         assert_eq!(pool, vec![("cdn_a".to_string(), 4)]);
         assert_eq!(tier_mapping.get("cdn_a"), Some(&3));
+        assert!(selection.is_none());
     }
 
     #[tokio::test]
@@ -5186,469 +4854,6 @@ mod tests {
         }
     }
 
-    async fn seed_map_manifest(
-        env: &TestEnvironment,
-        server_id: &str,
-        resource_id: &str,
-        version: &str,
-        resource_path: &str,
-        manifest_json: &str,
-        observed_cert_hash: Option<String>,
-    ) {
-        let spec = crate::modules::extent_map::parse_map_path(resource_path)
-            .unwrap()
-            .unwrap();
-        let parsed = crate::modules::extent_map::ExtentMap::parse_and_validate(
-            manifest_json.as_bytes(),
-            &spec.base_dir,
-        )
-        .unwrap();
-        let now = chrono::Utc::now().timestamp() as u64;
-        env.data_store
-            .set_health_info(
-                server_id,
-                resource_path,
-                &HealthInfo {
-                    is_alive: true,
-                    file_size: Some(parsed.size),
-                    last_check: now,
-                    observed_cert_hash,
-                    content_hash: None,
-                },
-            )
-            .await
-            .unwrap();
-        env.data_store
-            .set_string(
-                &crate::modules::extent_map::extent_map_storage_key(server_id, resource_path),
-                manifest_json,
-                Some(300),
-            )
-            .await
-            .unwrap();
-        env.data_store
-            .set_string(
-                &crate::modules::extent_map::resource_extent_map_storage_key(resource_id, version),
-                manifest_json,
-                Some(3600),
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn map_flow_emits_whole_file_and_subrange_fragments_across_transports_and_rejects_unmergeable()
-     {
-        let fp = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
-        let cert_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let yaml = format!(
-            r#"
-servers:
-  dfs_map:
-    id: dfs_map
-    url: "https://u:tok123@node.example.com"
-    type: dfs_node
-  h3_map:
-    id: h3_map
-    url: "https://u:tok123@h3.example.com"
-    type: dfs_node
-    h3_only: true
-    cert_hash: trust
-  ssh_map:
-    id: ssh_map
-    url: "http://u:tok123@ssh.example.com:2222"
-    type: dfs_node
-    ssh_only: true
-    ssh_fingerprint: "{fp}"
-  sftp_map:
-    id: sftp_map
-    url: "sftp://u:tok123@sftp.example.com:22/storage"
-    type: dfs_sftp
-    ssh_fingerprint: "{fp}"
-  cnb:
-    id: cnb
-    url: "https://cnb.example.com"
-    type: direct
-plugins: {{}}
-resources:
-  bgi_split:
-    latest: "0.68.0"
-    resource_type: "file"
-    download: "disabled"
-    legacy_client_support: false
-    legacy_client_full_range: false
-    versions:
-      default:
-        default: "map:/bgi/BetterGI.Install.${{version}}.json"
-        cnb: "/bettergi/BetterGI.Install.${{version}}.exe"
-    tries: ["cnb"]
-    server: ["dfs_map"]
-    flow: []
-"#
-        );
-        let mut config: AppConfig = serde_yaml::from_str(&yaml).unwrap();
-        assert!(config.validate_resources_map().is_empty());
-        for (id, scfg) in &config.servers {
-            config.server_impl.insert(
-                id.clone(),
-                crate::modules::server::ServerImpl::new(scfg).unwrap(),
-            );
-        }
-
-        let env = TestEnvironment::with_config(config).await;
-        let manifest = serde_json::json!({
-            "size": 10000,
-            "extents": [
-                { "offset": 0, "len": 4000, "path": "cas/pack_head" },
-                { "offset": 4042, "len": 5958, "path": "cas/big_asset" }
-            ]
-        })
-        .to_string();
-        let map_path = "map:/bgi/BetterGI.Install.0.68.0.json";
-        for srv in ["dfs_map", "ssh_map", "sftp_map"] {
-            seed_map_manifest(&env, srv, "bgi_split", "0.68.0", map_path, &manifest, None).await;
-        }
-        seed_map_manifest(
-            &env,
-            "h3_map",
-            "bgi_split",
-            "0.68.0",
-            map_path,
-            &manifest,
-            Some(cert_hex.to_string()),
-        )
-        .await;
-        env.data_store
-            .set_health_info(
-                "cnb",
-                "/bettergi/BetterGI.Install.0.68.0.exe",
-                &HealthInfo {
-                    is_alive: true,
-                    file_size: Some(10000),
-                    last_check: chrono::Utc::now().timestamp() as u64,
-                    observed_cert_hash: None,
-                    content_hash: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let service = env.services.flow_service.clone();
-        let mut context = FlowContext {
-            client_ip: Some("192.168.1.1".parse().unwrap()),
-            session_id: Some("0123456789abcdef0123456789abcdef".to_string()),
-            extras: json!({}),
-            capabilities: ClientCapabilities {
-                h3: true,
-                wrtc: true,
-                wt: true,
-                ssh: true,
-                sftp: true,
-            },
-            internal: false,
-        };
-        let options = FlowOptions {
-            cdn_full_range: false,
-        };
-
-        // 1. Whole standalone CAS object (4042..=9999 -> len 5958) signs WITHOUT range hex and appends `#range=0-`
-        let whole_target = FlowTarget {
-            resource_id: "bgi_split".to_string(),
-            version: "0.68.0".to_string(),
-            sub_path: None,
-            file_size: Some(5958),
-            ranges: Some(vec![(4042, 9999)]),
-        };
-        let dfs_item = vec![FlowItem {
-            insert: None,
-            rules: vec![],
-            mode: FlowMode::AND,
-            r#use: vec!["server dfs_map 10".parse().unwrap()],
-            tier: 0,
-        }];
-        let whole_res = service
-            .execute_flow(
-                &whole_target,
-                &context,
-                &options,
-                &dfs_item,
-                FlowPenalties::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(
-            whole_res
-                .url
-                .starts_with("https://node.example.com/bgi/cas/big_asset?$=")
-        );
-        assert!(
-            whole_res.url.ends_with("#range=0-"),
-            "got {}",
-            whole_res.url
-        );
-        let sig_part = whole_res
-            .url
-            .split("?$=")
-            .nth(1)
-            .unwrap()
-            .split('#')
-            .next()
-            .unwrap();
-        // 32 uuid + 8 expire + 64 hmac = 104 hex chars when signed without ranges
-        assert_eq!(
-            sig_part.len(),
-            104,
-            "whole-object signature must omit range suffix"
-        );
-
-        // 2. Partial slice (4142..=5141 -> phys 100..=1099) across H3, SSH, and SFTP preserves transport fragments + `&range=`
-        let slice_target = FlowTarget {
-            resource_id: "bgi_split".to_string(),
-            version: "0.68.0".to_string(),
-            sub_path: None,
-            file_size: Some(1000),
-            ranges: Some(vec![(4142, 5141)]),
-        };
-        let h3_frag = format!("cert={cert_hex}&range=100-1099");
-        for (srv, expected_prefix, expected_frag) in [
-            (
-                "h3_map",
-                "http3://h3.example.com/bgi/cas/big_asset?$=",
-                h3_frag.as_str(),
-            ),
-            (
-                "ssh_map",
-                "ssh+http://ssh.example.com:2222/bgi/cas/big_asset?$=",
-                "range=100-1099",
-            ),
-            (
-                "sftp_map",
-                "sftp://sftp.example.com:22/storage/bgi/cas/big_asset#",
-                "range=100-1099",
-            ),
-        ] {
-            let items = vec![FlowItem {
-                insert: None,
-                rules: vec![],
-                mode: FlowMode::AND,
-                r#use: vec![format!("server {srv} 10").parse().unwrap()],
-                tier: 0,
-            }];
-            let res = service
-                .execute_flow(
-                    &slice_target,
-                    &context,
-                    &options,
-                    &items,
-                    FlowPenalties::default(),
-                    None,
-                )
-                .await
-                .unwrap();
-            assert!(
-                res.url.starts_with(expected_prefix),
-                "srv={srv} url={}",
-                res.url
-            );
-            assert!(
-                res.url.ends_with(expected_frag),
-                "srv={srv} url={}",
-                res.url
-            );
-        }
-
-        // 3. Non-map server (`cnb`) in same resource returns full-package URL without `#range=`
-        let cnb_items = vec![FlowItem {
-            insert: None,
-            rules: vec![],
-            mode: FlowMode::AND,
-            r#use: vec!["server cnb 10".parse().unwrap()],
-            tier: 0,
-        }];
-        let cnb_res = service
-            .execute_flow(
-                &slice_target,
-                &context,
-                &options,
-                &cnb_items,
-                FlowPenalties::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            cnb_res.url,
-            "https://cnb.example.com/bettergi/BetterGI.Install.0.68.0.exe"
-        );
-
-        // 4. Cross-extent or TLV-gap range is rejected directly with 416 ERR_RANGE_NOT_SATISFIABLE, never falling back to `cnb`
-        let mixed_items = vec![
-            FlowItem {
-                insert: None,
-                rules: vec![],
-                mode: FlowMode::AND,
-                r#use: vec!["server dfs_map 10".parse().unwrap()],
-                tier: 0,
-            },
-            FlowItem {
-                insert: None,
-                rules: vec![],
-                mode: FlowMode::AND,
-                r#use: vec!["server cnb 10".parse().unwrap()],
-                tier: 1,
-            },
-        ];
-        for bad_range in [(3900, 4100), (4000, 4041)] {
-            let bad_target = FlowTarget {
-                resource_id: "bgi_split".to_string(),
-                version: "0.68.0".to_string(),
-                sub_path: None,
-                file_size: Some(u64::from(bad_range.1 - bad_range.0 + 1)),
-                ranges: Some(vec![bad_range]),
-            };
-            let err = service
-                .execute_flow(
-                    &bad_target,
-                    &context,
-                    &options,
-                    &mixed_items,
-                    FlowPenalties::default(),
-                    None,
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                err.to_string().starts_with("ERR_RANGE_NOT_SATISFIABLE:"),
-                "expected ERR_RANGE_NOT_SATISFIABLE: prefix, got {err}"
-            );
-            assert_eq!(err.http_status_code(), 416);
-        }
-
-        // 5. During initial sync window before ANY map node has uploaded `{ver}.json`, valid requests fall back to `cnb`
-        let unsynced_target = FlowTarget {
-            resource_id: "bgi_split".to_string(),
-            version: "0.69.0".to_string(),
-            sub_path: None,
-            file_size: Some(256),
-            ranges: Some(vec![(0, 255)]),
-        };
-        env.data_store
-            .set_health_info(
-                "dfs_map",
-                "map:/bgi/BetterGI.Install.0.69.0.json",
-                &HealthInfo {
-                    is_alive: false,
-                    file_size: None,
-                    last_check: chrono::Utc::now().timestamp() as u64,
-                    observed_cert_hash: None,
-                    content_hash: None,
-                },
-            )
-            .await
-            .unwrap();
-        env.data_store
-            .set_health_info(
-                "cnb",
-                "/bettergi/BetterGI.Install.0.69.0.exe",
-                &HealthInfo {
-                    is_alive: true,
-                    file_size: Some(10000),
-                    last_check: chrono::Utc::now().timestamp() as u64,
-                    observed_cert_hash: None,
-                    content_hash: None,
-                },
-            )
-            .await
-            .unwrap();
-        context.capabilities = ClientCapabilities::default();
-        let fallback_res = service
-            .execute_flow(
-                &unsynced_target,
-                &context,
-                &options,
-                &mixed_items,
-                FlowPenalties::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(fallback_res.selected_server_id.as_deref(), Some("cnb"));
-        assert_eq!(
-            fallback_res.url,
-            "https://cnb.example.com/bettergi/BetterGI.Install.0.69.0.exe"
-        );
-
-        // 6. u64 weight sum handles multiple u32::MAX weights without overflow panic
-        let huge_pool = vec![("a".to_string(), u32::MAX), ("b".to_string(), u32::MAX)];
-        let picked = service.weighted_random_selection(&huge_pool).unwrap();
-        assert!(picked.0 == "a" || picked.0 == "b");
-        assert_eq!(picked.1, u32::MAX);
-
-        // 7. Rolling manifest divergence: lagging map node (`dfs_map` size 10000) does not block
-        //    fresh map node (`ssh_map` size 12000) for range 10000..=11999, while truly cross-extent
-        //    ranges still return 416 without leaking to `cnb`.
-        let updated_manifest = serde_json::json!({
-            "size": 12000,
-            "extents": [
-                { "offset": 0, "len": 4000, "path": "cas/pack_head" },
-                { "offset": 4042, "len": 5958, "path": "cas/big_asset" },
-                { "offset": 10000, "len": 2000, "path": "cas/new_tail" }
-            ]
-        })
-        .to_string();
-        seed_map_manifest(
-            &env,
-            "ssh_map",
-            "bgi_split",
-            "0.68.0",
-            map_path,
-            &updated_manifest,
-            None,
-        )
-        .await;
-        context.capabilities.ssh = true;
-        let divergent_items = vec![
-            FlowItem {
-                insert: None,
-                rules: vec![],
-                mode: FlowMode::AND,
-                r#use: vec![
-                    "server dfs_map 1000".parse().unwrap(),
-                    "server ssh_map 1".parse().unwrap(),
-                ],
-                tier: 0,
-            },
-            FlowItem {
-                insert: None,
-                rules: vec![],
-                mode: FlowMode::AND,
-                r#use: vec!["server cnb 10".parse().unwrap()],
-                tier: 1,
-            },
-        ];
-        let tail_target = FlowTarget {
-            resource_id: "bgi_split".to_string(),
-            version: "0.68.0".to_string(),
-            sub_path: None,
-            file_size: Some(2000),
-            ranges: Some(vec![(10000, 11999)]),
-        };
-        let div_res = service
-            .execute_flow(
-                &tail_target,
-                &context,
-                &options,
-                &divergent_items,
-                FlowPenalties::default(),
-                None,
-            )
-            .await
-            .expect("fresh map peer must satisfy range even when lagging peer fails");
-        assert_eq!(div_res.selected_server_id.as_deref(), Some("ssh_map"));
-        assert!(div_res.url.contains("/bgi/cas/new_tail"));
-    }
-
     fn yaml_two_servers() -> Vec<FlowItem> {
         vec![FlowItem {
             insert: None,
@@ -5668,8 +4873,6 @@ resources:
         }]
     }
 
-    // a lone banned server degrades to last-resort fallback instead of
-    // emptying the pool into NO_RES_AVAILABLE
     #[tokio::test]
     async fn banned_single_server_falls_back_instead_of_emptying_pool() {
         let env = TestEnvironment::new().await;
@@ -5693,7 +4896,6 @@ resources:
         assert_eq!(result.selected_server_id.as_deref(), Some("test_server_1"));
     }
 
-    // when every candidate is banned the pool still serves traffic
     #[tokio::test]
     async fn banned_all_servers_fall_back() {
         let env = TestEnvironment::new().await;
@@ -5717,7 +4919,6 @@ resources:
         assert!(result.selected_server_id.is_some());
     }
 
-    // a healthy non-banned candidate is always preferred over banned ones
     #[tokio::test]
     async fn non_banned_candidate_is_preferred_over_banned() {
         let env = TestEnvironment::new().await;
@@ -5743,12 +4944,10 @@ resources:
         }
     }
 
-    // transport-incompatible servers stay rejected even in the fallback phase
     #[tokio::test]
     async fn fallback_still_rejects_transport_incompatible_servers() {
         let service = create_h3_test_flow_service().await;
         let (target, mut context, options) = create_test_context();
-        // client cannot speak h3; the only candidate is h3_only and banned
         context.capabilities.h3 = false;
         let item = vec![FlowItem {
             insert: None,
@@ -5777,5 +4976,553 @@ resources:
             err.is_err(),
             "h3-only server must stay unusable without h3 capability"
         );
+    }
+
+    // ======================== map: slice routing & cost tests ========================
+
+    #[derive(Default)]
+    struct MockOriginCounters {
+        probe_256: std::sync::atomic::AtomicUsize,
+        full_manifest: std::sync::atomic::AtomicUsize,
+        other_reqs: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn spawn_manifest_origin(
+        manifest_body: &'static str,
+        corrupt_full_body: bool,
+    ) -> (String, Arc<MockOriginCounters>, tokio::task::JoinHandle<()>) {
+        use axum::{Router, extract::State, http::HeaderMap, http::StatusCode, routing::get};
+        use std::sync::atomic::Ordering;
+
+        let counters = Arc::new(MockOriginCounters::default());
+        let state = counters.clone();
+        let app = Router::new()
+            .route(
+                "/bgi/pack/1.0.0.json",
+                get(
+                    move |State(c): State<Arc<MockOriginCounters>>, headers: HeaderMap| async move {
+                        if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok())
+                            && r == "bytes=0-255"
+                        {
+                            c.probe_256.fetch_add(1, Ordering::SeqCst);
+                            let end = manifest_body.len().min(256);
+                            return (
+                                StatusCode::PARTIAL_CONTENT,
+                                [(
+                                    axum::http::header::CONTENT_RANGE,
+                                    format!("bytes 0-{}/{}", end - 1, manifest_body.len()),
+                                )],
+                                manifest_body[..end].to_string(),
+                            );
+                        }
+                        c.full_manifest.fetch_add(1, Ordering::SeqCst);
+                        let body = if corrupt_full_body {
+                            "{broken-json".to_string()
+                        } else {
+                            manifest_body.to_string()
+                        };
+                        (
+                            StatusCode::OK,
+                            [(
+                                axum::http::header::CONTENT_RANGE,
+                                format!("bytes 0-0/{}", body.len()),
+                            )],
+                            body,
+                        )
+                    },
+                ),
+            )
+            .fallback(get({
+                let c2 = counters.clone();
+                move || {
+                    let c2 = c2.clone();
+                    async move {
+                        c2.other_reqs.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "exe-bytes")
+                    }
+                }
+            }))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), counters, handle)
+    }
+
+    fn sample_manifest_json() -> &'static str {
+        r#"{
+            "size": 4096,
+            "extents": [
+                { "offset": 0, "len": 1024, "phys_offset": 0, "path": "cas/00000000000000000000000000000001" },
+                { "offset": 1024, "len": 3072, "phys_offset": 0, "path": "cas/00000000000000000000000000000002" }
+            ],
+            "installer_end": 512,
+            "index": { "a.dll": { "name": "a.dll", "offset": 1024, "raw_offset": 1024, "size": 3072 } },
+            "metadata": { "repo_name": "BetterGI", "tag_name": "1.0.0" }
+        }"#
+    }
+
+    fn build_map_resource_config(servers: Vec<(&str, &str, bool)>) -> crate::config::AppConfig {
+        let mut cfg = crate::tests::mocks::create_default_test_config();
+        cfg.servers.clear();
+        cfg.server_impl.clear();
+        cfg.resources.clear();
+
+        let mut version_map = HashMap::new();
+        let mut flow_uses = Vec::new();
+        for (idx, (id, url, is_map)) in servers.into_iter().enumerate() {
+            let sc = crate::config::ServerConfig {
+                id: id.to_string(),
+                url: url.to_string(),
+                r#type: "direct".to_string(),
+                ..Default::default()
+            };
+            cfg.server_impl.insert(
+                id.to_string(),
+                crate::modules::server::ServerImpl::new(&sc).unwrap(),
+            );
+            cfg.servers.insert(id.to_string(), sc);
+            version_map.insert(
+                id.to_string(),
+                if is_map {
+                    "map:/bgi/pack/${version}.json".to_string()
+                } else {
+                    "/bettergi_${version}.exe".to_string()
+                },
+            );
+            flow_uses.push((
+                if is_map { 0u32 } else { 1u32 },
+                FlowUse::Server {
+                    id: id.to_string(),
+                    weight: 10,
+                },
+                idx,
+            ));
+        }
+
+        let mut tier0 = Vec::new();
+        let mut tier1 = Vec::new();
+        for (tier, u, _) in flow_uses {
+            if tier == 0 {
+                tier0.push(u);
+            } else {
+                tier1.push(u);
+            }
+        }
+        let mut flow = Vec::new();
+        if !tier0.is_empty() {
+            flow.push(FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: tier0,
+                tier: 0,
+            });
+        }
+        if !tier1.is_empty() {
+            flow.push(FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: tier1,
+                tier: 1,
+            });
+        }
+
+        let mut versions = HashMap::new();
+        versions.insert("default".to_string(), version_map);
+        cfg.resources.insert(
+            "bgi_split".to_string(),
+            crate::config::ResourceConfig {
+                latest: "1.0.0".to_string(),
+                versions,
+                tries: vec![],
+                server: vec![],
+                flow,
+                challenge: None,
+                download: crate::config::DownloadPolicy::Disabled,
+                resource_type: "file".to_string(),
+                cache_enabled: false,
+                cache_subpaths: vec![],
+                cache_max_age: 300,
+                legacy_client_support: false,
+                legacy_client_full_range: false,
+                changelog: None,
+                version_provider: None,
+                version_files: vec![],
+                version_file_split_ttl: 0,
+            },
+        );
+        assert!(cfg.validate_map_resources().is_empty());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn map_five_nodes_probe_256b_with_at_most_one_full_manifest_fetch() {
+        use std::sync::atomic::Ordering;
+
+        let names = ["fontinalia", "makoto", "elysia", "mihomo", "xiangling"];
+        let mut origins = Vec::new();
+        for _ in names {
+            origins.push(spawn_manifest_origin(sample_manifest_json(), false).await);
+        }
+        let server_specs: Vec<(&str, &str, bool)> = names
+            .iter()
+            .zip(origins.iter())
+            .map(|(n, (url, _, _))| (*n, url.as_str(), true))
+            .collect();
+
+        let cfg = build_map_resource_config(server_specs);
+        let flow = cfg.resources["bgi_split"].flow.clone();
+        let env = TestEnvironment::with_config(cfg).await;
+        let (_, context, options) = create_test_context();
+
+        let target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(1024),
+            ranges: Some(vec![(0, 1023)]),
+        };
+
+        // Walk through all 5 nodes with empty health cache by adding each chosen node to banned
+        let mut banned = Vec::new();
+        for _ in 0..5 {
+            let res = env
+                .services
+                .flow_service
+                .execute_flow(
+                    &target,
+                    &context,
+                    &options,
+                    &flow,
+                    FlowPenalties {
+                        banned: banned.clone(),
+                        demoted: vec![],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                res.url
+                    .ends_with("/bgi/pack/cas/00000000000000000000000000000001#range=0-")
+            );
+            banned.push(res.selected_server_id.unwrap());
+        }
+
+        let total_probes: usize = origins
+            .iter()
+            .map(|(_, c, _)| c.probe_256.load(Ordering::SeqCst))
+            .sum();
+        let total_full: usize = origins
+            .iter()
+            .map(|(_, c, _)| c.full_manifest.load(Ordering::SeqCst))
+            .sum();
+
+        assert_eq!(total_probes, 5, "each node does exactly one 256B probe");
+        assert_eq!(
+            total_full, 1,
+            "manifest JSON is fetched in full at most once across all 5 mirror nodes"
+        );
+
+        for (_, _, h) in origins {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn map_cross_extent_returns_416_with_zero_upstream_probes_and_no_exe_fallback() {
+        use std::sync::atomic::Ordering;
+
+        let (map_url, map_c, h1) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let (exe_url, exe_c, h2) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let cfg = build_map_resource_config(vec![
+            ("fontinalia", &map_url, true),
+            ("cnb", &exe_url, false),
+        ]);
+        let flow = cfg.resources["bgi_split"].flow.clone();
+        let env = TestEnvironment::with_config(cfg).await;
+        let (_, context, options) = create_test_context();
+
+        // Cold cross-extent request: fetches manifest once, returns 416, never touches cnb (.exe)
+        let bad_target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(400),
+            ranges: Some(vec![(900, 1299)]),
+        };
+        let err = env
+            .services
+            .flow_service
+            .execute_flow(
+                &bad_target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 416);
+        assert!(err.to_string().starts_with("ERR_RANGE_NOT_SATISFIABLE:"));
+        assert_eq!(
+            exe_c.other_reqs.load(Ordering::SeqCst),
+            0,
+            "416 must never fall back to cnb"
+        );
+
+        // Warm cross-extent request: 0 new upstream requests to ANY server
+        let probes_before = map_c.probe_256.load(Ordering::SeqCst);
+        let full_before = map_c.full_manifest.load(Ordering::SeqCst);
+        let err2 = env
+            .services
+            .flow_service
+            .execute_flow(
+                &bad_target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.http_status_code(), 416);
+        assert_eq!(map_c.probe_256.load(Ordering::SeqCst), probes_before);
+        assert_eq!(map_c.full_manifest.load(Ordering::SeqCst), full_before);
+        assert_eq!(exe_c.other_reqs.load(Ordering::SeqCst), 0);
+
+        // Subrange inside second extent [1024, 4096) -> physical 100-299
+        let sub_target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(200),
+            ranges: Some(vec![(1124, 1323)]),
+        };
+        let ok = env
+            .services
+            .flow_service
+            .execute_flow(
+                &sub_target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            ok.url
+                .ends_with("/bgi/pack/cas/00000000000000000000000000000002#range=100-299")
+        );
+
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn map_cold_start_broken_manifest_marks_node_dead_and_fails_over() {
+        let (bad_url, _, h_bad) = spawn_manifest_origin(sample_manifest_json(), true).await;
+        let (good_url, _, h_good) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let cfg = build_map_resource_config(vec![
+            ("bad_map", &bad_url, true),
+            ("good_map", &good_url, true),
+        ]);
+        // Put bad_map at tier 0 and good_map at tier 1 to force deterministic order
+        let flow = vec![
+            FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: vec![FlowUse::Server {
+                    id: "bad_map".to_string(),
+                    weight: 10,
+                }],
+                tier: 0,
+            },
+            FlowItem {
+                insert: None,
+                rules: vec![],
+                mode: FlowMode::AND,
+                r#use: vec![FlowUse::Server {
+                    id: "good_map".to_string(),
+                    weight: 10,
+                }],
+                tier: 1,
+            },
+        ];
+        let env = TestEnvironment::with_config(cfg).await;
+        let (_, context, options) = create_test_context();
+        let target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(1024),
+            ranges: Some(vec![(0, 1023)]),
+        };
+
+        let res = env
+            .services
+            .flow_service
+            .execute_flow(
+                &target,
+                &context,
+                &options,
+                &flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .expect("broken manifest node must fail over cleanly to healthy mirror");
+        assert_eq!(res.selected_server_id.as_deref(), Some("good_map"));
+
+        let bad_health = env
+            .app_context
+            .data_store
+            .get_health_info("bad_map", "/bgi/pack/1.0.0.json")
+            .await
+            .unwrap()
+            .expect("bad_map health recorded");
+        assert!(!bad_health.is_alive);
+
+        h_bad.abort();
+        h_good.abort();
+    }
+
+    #[tokio::test]
+    async fn map_h3_trust_preserves_cert_and_range_fragment_and_kachina_projects_root() {
+        use std::sync::atomic::Ordering;
+
+        let (map_url, map_c, h1) = spawn_manifest_origin(sample_manifest_json(), false).await;
+        let mut cfg = build_map_resource_config(vec![("fontinalia", &map_url, true)]);
+        let observed = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        // Add an h3_only trust node whose health is pre-cached at /bgi/pack/1.0.0.json
+        let h3_sc = crate::config::ServerConfig {
+            id: "h3_map".to_string(),
+            url: "https://h3-map.example.com".to_string(),
+            r#type: "direct".to_string(),
+            h3_only: true,
+            cert_hash: Some("trust".to_string()),
+            ..Default::default()
+        };
+        cfg.server_impl.insert(
+            "h3_map".to_string(),
+            crate::modules::server::ServerImpl::new(&h3_sc).unwrap(),
+        );
+        cfg.servers.insert("h3_map".to_string(), h3_sc);
+        cfg.resources
+            .get_mut("bgi_split")
+            .unwrap()
+            .versions
+            .get_mut("default")
+            .unwrap()
+            .insert(
+                "h3_map".to_string(),
+                "map:/bgi/pack/${version}.json".to_string(),
+            );
+
+        let env = TestEnvironment::with_config(cfg).await;
+
+        // 1. Kachina metadata root projection warms ExtentMapStore in 1 GET and 0 cas/* requests
+        let meta = crate::modules::external::kachina::parse_kachina_metadata(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "bgi_split",
+            "1.0.0",
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("kachina projected");
+        assert_eq!(meta.installer_end, 512);
+        assert_eq!(meta.metadata["tag_name"], "1.0.0");
+        assert_eq!(map_c.full_manifest.load(Ordering::SeqCst), 1);
+        assert_eq!(map_c.other_reqs.load(Ordering::SeqCst), 0);
+
+        // 2. h3_only + trust uses cached ExtentMapStore + observed_cert_hash at /bgi/pack/1.0.0.json
+        env.app_context
+            .data_store
+            .set_health_info(
+                "h3_map",
+                "/bgi/pack/1.0.0.json",
+                &HealthInfo {
+                    is_alive: true,
+                    file_size: Some(512),
+                    last_check: chrono::Utc::now().timestamp() as u64,
+                    observed_cert_hash: Some(observed.to_string()),
+                    content_hash: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let (_, mut context, options) = create_test_context();
+        context.capabilities.h3 = true;
+        let h3_flow = vec![FlowItem {
+            insert: None,
+            rules: vec![],
+            mode: FlowMode::AND,
+            r#use: vec![FlowUse::Server {
+                id: "h3_map".to_string(),
+                weight: 10,
+            }],
+            tier: 0,
+        }];
+        let target = FlowTarget {
+            resource_id: "bgi_split".to_string(),
+            version: "1.0.0".to_string(),
+            sub_path: None,
+            file_size: Some(200),
+            ranges: Some(vec![(1024, 1223)]),
+        };
+        let res = env
+            .services
+            .flow_service
+            .execute_flow(
+                &target,
+                &context,
+                &options,
+                &h3_flow,
+                FlowPenalties::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.url,
+            format!(
+                "http3://h3-map.example.com/bgi/pack/cas/00000000000000000000000000000002#cert={observed}&range=0-199"
+            )
+        );
+
+        h1.abort();
+    }
+
+    #[test]
+    fn map_resource_config_validation_enforces_isolation_gates() {
+        let mut cfg = build_map_resource_config(vec![("s1", "https://cdn.example.com", true)]);
+        cfg.resources.get_mut("bgi_split").unwrap().download =
+            crate::config::DownloadPolicy::Enabled;
+        assert!(!cfg.validate_map_resources().is_empty());
+
+        let mut cfg2 = build_map_resource_config(vec![("s1", "https://cdn.example.com", true)]);
+        cfg2.resources
+            .get_mut("bgi_split")
+            .unwrap()
+            .legacy_client_support = true;
+        assert!(!cfg2.validate_map_resources().is_empty());
+
+        let mut cfg3 = build_map_resource_config(vec![("s1", "https://cdn.example.com", true)]);
+        cfg3.resources.get_mut("bgi_split").unwrap().resource_type = "prefix".to_string();
+        assert!(!cfg3.validate_map_resources().is_empty());
     }
 }
