@@ -339,6 +339,7 @@ mod tests {
     #[test]
     fn test_version_file_path_for_prefix_resource() {
         let mut resource = crate::config::ResourceConfig {
+            header: std::collections::HashMap::new(),
             latest: "1.0.0".to_string(),
             versions: std::collections::HashMap::new(),
             tries: vec![],
@@ -379,6 +380,7 @@ mod tests {
     #[test]
     fn collect_resource_server_ids_ignores_zero_and_sub_adjustments() {
         let resource = crate::config::ResourceConfig {
+            header: std::collections::HashMap::new(),
             latest: "1.0.0".to_string(),
             versions: std::collections::HashMap::new(),
             tries: vec![],
