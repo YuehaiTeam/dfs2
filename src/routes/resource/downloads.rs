@@ -203,6 +203,13 @@ pub async fn handle_download_request_unified(
     user_agent: Option<String>,
     h3_override: Option<String>, // X-DFS-Override header value for h3 capability detection
 ) -> DfsResult<DownloadResponse> {
+    let parsed_ranges = match range.as_deref() {
+        Some(r) => {
+            parse_range_for_flow(r).map_err(|reason| DfsError::invalid_input("range", reason))?
+        }
+        None => None,
+    };
+
     let config_guard = ctx.shared_config.load();
 
     // 统一资源验证：使用ResourceService验证资源存在性和类型
@@ -554,9 +561,6 @@ pub async fn handle_download_request_unified(
             status: CacheStatus::Miss,
         });
     }
-
-    // 解析range参数（保持原有逻辑，让flow规则正常工作）
-    let parsed_ranges = range.as_ref().and_then(|r| parse_range_for_flow(r));
 
     // 根据range请求计算实际请求的文件大小
     let request_file_size = if let Some(ref ranges) = parsed_ranges {
@@ -939,6 +943,9 @@ pub async fn download_json(
 
     // 提取 range 参数（历史客户端支持）
     let range = params.get("range").cloned();
+    if let Some(ref r) = range {
+        parse_range_for_flow(r).map_err(|reason| DfsError::invalid_input("range", reason))?;
+    }
 
     // 统一从 sid 参数获取，支持历史客户端
     let session_id = {
@@ -1136,6 +1143,9 @@ pub async fn download_prefix_json(
 
     // 提取 range 参数（历史客户端支持）
     let range = params.get("range").cloned();
+    if let Some(ref r) = range {
+        parse_range_for_flow(r).map_err(|reason| DfsError::invalid_input("range", reason))?;
+    }
 
     // 统一从 sid 参数获取，支持历史客户端
     let session_id = {
@@ -1427,5 +1437,36 @@ mod tests {
             }
             other => panic!("expected bound-to-file error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn download_rejects_inverted_and_malformed_ranges() {
+        let env = TestEnvironment::new().await;
+        for bad_range in ["200-100", "abc", "10-20-30", "-50"] {
+            assert!(crate::routes::resource::parse_range_for_flow(bad_range).is_err());
+            assert_eq!(calculate_actual_bytes_from_range(Some(bad_range), 4096), 0);
+
+            let err = handle_download_request_unified(
+                "free_other".to_string(),
+                None,
+                None,
+                Some(bad_range.to_string()),
+                &env.app_context,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("malformed or inverted range must return 400 InvalidInput");
+            assert!(
+                matches!(err, DfsError::InvalidInput { ref field, .. } if field == "range"),
+                "unexpected error for {bad_range}: {err:?}"
+            );
+        }
+        assert_eq!(calculate_actual_bytes_from_range(Some("0-"), 4096), 4096);
+        assert_eq!(
+            calculate_actual_bytes_from_range(Some("100-199"), 4096),
+            100
+        );
     }
 }

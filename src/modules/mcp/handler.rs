@@ -941,35 +941,60 @@ impl DfsMcp {
         .or_else(|| version_base_path_for_resource(&resource, &version, Some(&args.server_id))) else {
             return Self::tool_err("no path for this resource on that server");
         };
-        let path = crate::modules::extent_map::strip_map_prefix(&raw_path);
-        let health_path = server.health_check_path.clone();
-        let file_size = match health_path.as_deref() {
-            Some(hp) => self
-                .state
-                .ctx
-                .data_store
-                .get_health_info(&args.server_id, hp)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|h| h.file_size),
-            None => None,
-        };
-        let cap = match file_size {
-            Some(0) => return Self::tool_err("object size is 0"),
-            Some(n) => n.min(max_bytes),
-            None => max_bytes,
-        };
-        if cap > u64::from(u32::MAX) + 1 {
-            return Self::tool_err("max_bytes exceeds a single Range (end must fit in 32 bits)");
-        }
-        let end = (cap - 1) as u32;
-        let range = format!("0-{end}");
+        let (path, phys_start, end, file_size) =
+            if crate::modules::extent_map::is_map_path(&raw_path) {
+                match self
+                    .state
+                    .ctx
+                    .flow_service
+                    .extent_maps()
+                    .resolve_probe_slice(
+                        &self.state.ctx.data_store,
+                        &args.resid,
+                        &version,
+                        &args.server_id,
+                        &server,
+                        &server_impl,
+                        &raw_path,
+                        max_bytes,
+                    )
+                    .await
+                {
+                    Ok((p, s32, e32, logical_size)) => (p, s32, e32, Some(logical_size)),
+                    Err(msg) => return Self::tool_err(msg),
+                }
+            } else {
+                let health_path = server.health_check_path.clone();
+                let file_size = match health_path.as_deref() {
+                    Some(hp) => self
+                        .state
+                        .ctx
+                        .data_store
+                        .get_health_info(&args.server_id, hp)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|h| h.file_size),
+                    None => None,
+                };
+                let cap = match file_size {
+                    Some(0) => return Self::tool_err("object size is 0"),
+                    Some(n) => n.min(max_bytes),
+                    None => max_bytes,
+                };
+                if cap > u64::from(u32::MAX) + 1 {
+                    return Self::tool_err(
+                        "max_bytes exceeds a single Range (end must fit in 32 bits)",
+                    );
+                }
+                (raw_path, 0u32, (cap - 1) as u32, file_size)
+            };
+        let range = format!("{phys_start}-{end}");
         let capped = range_is_signed(&server.r#type);
         let mut url = match server_impl
             .url_expiring(
                 &path,
-                Some(vec![(0, end)]),
+                Some(vec![(phys_start, end)]),
                 None,
                 Some(&self.state.ctx.data_store),
                 ttl,

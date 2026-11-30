@@ -167,7 +167,7 @@ impl FlowContext {
 pub struct FlowOptions {
     pub cdn_full_range: bool,
     /// 内部取件直接请求 `map:` 的原始清单文件，不做分片区间换算。
-    #[serde(default)]
+    #[serde(skip)]
     pub raw_manifest: bool,
 }
 

@@ -228,68 +228,114 @@ pub async fn fetch_file_range(
         }
     };
 
-    // 使用全局 HTTP 客户端下载文件
+    let expected_range_start = single_range.map(|(s, _)| u64::from(s));
+
+    // 使用全局 HTTP 客户端下载文件，整体受 6s 热路径超时约束（脱离 FETCH_CLIENT 的 60s 读超时）
     let mut request = FETCH_CLIENT.get(&request_url);
 
     if !range_header.is_empty() {
         request = request.header("Range", &range_header);
     }
 
-    let response = match request.send().await {
-        Ok(resp) => Ok(resp),
-        Err(e) => Err(DfsError::NetworkError {
+    const KACHINA_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+    const MAX_UNRANGED_FETCH_BYTES: u64 = 400 * 1024 * 1024;
+    let max_body_bytes = single_range
+        .map(|(s, e)| u64::from(e).saturating_sub(u64::from(s)) + 1)
+        .unwrap_or(MAX_UNRANGED_FETCH_BYTES);
+
+    tokio::time::timeout(KACHINA_FETCH_TIMEOUT, async {
+        let mut response = request.send().await.map_err(|e| DfsError::NetworkError {
             reason: e.to_string(),
-        }),
-    }?;
+        })?;
 
-    let status = response.status();
-    if status == axum::http::StatusCode::RANGE_NOT_SATISFIABLE {
-        if ranges.as_deref() == Some(&[(0, 255)])
-            && unsatisfiable_total_len(response.headers()).is_some_and(|total| total < 256)
+        let status = response.status();
+        if status == axum::http::StatusCode::RANGE_NOT_SATISFIABLE {
+            if ranges.as_deref() == Some(&[(0, 255)])
+                && unsatisfiable_total_len(response.headers()).is_some_and(|total| total < 256)
+            {
+                return Ok(Bytes::new());
+            }
+            return Err(DfsError::NetworkError {
+                reason: format!("{E_READ_RESPONSE_FAILED}: {status}"),
+            });
+        }
+        if !range_header.is_empty() {
+            if status != axum::http::StatusCode::PARTIAL_CONTENT {
+                return Err(DfsError::NetworkError {
+                    reason: format!(
+                        "{E_READ_RESPONSE_FAILED}: expected 206 Partial Content for Range '{range_header}', got {status}"
+                    ),
+                });
+            }
+            if let Some(expected_start) = expected_range_start
+                && let Some(actual_start) = parse_partial_content_range_start(response.headers())
+                && actual_start != expected_start
+            {
+                return Err(DfsError::NetworkError {
+                    reason: format!(
+                        "{E_READ_RESPONSE_FAILED}: Content-Range start {actual_start} does not match requested start {expected_start}"
+                    ),
+                });
+            }
+        } else if !status.is_success() {
+            return Err(DfsError::NetworkError {
+                reason: format!("{E_READ_RESPONSE_FAILED}: {status}"),
+            });
+        }
+
+        if let Some(content_len) = response.content_length()
+            && content_len > max_body_bytes
         {
-            return Ok(Bytes::new());
-        }
-        return Err(DfsError::NetworkError {
-            reason: format!("{E_READ_RESPONSE_FAILED}: {status}"),
-        });
-    }
-    if !status.is_success() {
-        return Err(DfsError::NetworkError {
-            reason: format!("{E_READ_RESPONSE_FAILED}: {status}"),
-        });
-    }
-
-    let bytes = response.bytes().await.map_err(|e| DfsError::NetworkError {
-        reason: e.to_string(),
-    })?;
-
-    if status == axum::http::StatusCode::OK
-        && let Some((start, end)) = single_range
-    {
-        let s = start as usize;
-        let e = end as usize;
-        if s < bytes.len() {
-            return Ok(bytes.slice(s..bytes.len().min(e.saturating_add(1))));
-        }
-        if start > 0 {
             return Err(DfsError::NetworkError {
                 reason: format!(
-                    "{E_READ_RESPONSE_FAILED}: 200 response shorter than range start {start}"
+                    "{E_READ_RESPONSE_FAILED}: response content length {content_len} exceeds expected {max_body_bytes}"
                 ),
             });
         }
-    }
 
-    Ok(bytes)
+        let mut buf = bytes::BytesMut::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| DfsError::NetworkError {
+            reason: e.to_string(),
+        })? {
+            if (buf.len() + chunk.len()) as u64 > max_body_bytes {
+                return Err(DfsError::NetworkError {
+                    reason: format!(
+                        "{E_READ_RESPONSE_FAILED}: response body exceeds expected {max_body_bytes} bytes"
+                    ),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        Ok(buf.freeze())
+    })
+    .await
+    .map_err(|_| DfsError::NetworkError {
+        reason: format!("{E_READ_RESPONSE_FAILED}: fetch exceeded 6s timeout"),
+    })?
 }
 
 fn unsatisfiable_total_len(headers: &axum::http::HeaderMap) -> Option<u64> {
     let raw = headers
         .get(axum::http::header::CONTENT_RANGE)?
         .to_str()
-        .ok()?;
-    let suffix = raw.trim().strip_prefix("bytes */")?;
+        .ok()?
+        .trim();
+    let rest = raw.strip_prefix("bytes")?.trim();
+    let suffix = rest.strip_prefix("*/")?.trim();
     suffix.parse::<u64>().ok()
+}
+
+fn parse_partial_content_range_start(headers: &axum::http::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(axum::http::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .trim();
+    let rest = raw.strip_prefix("bytes")?.trim();
+    let (span, _) = rest.split_once('/')?;
+    let (start_str, _) = span.trim().split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
 }
 
 /// 从已通过分片校验的同根 `{ver}.json` 提取 `{ installer_end, index, metadata }`：
@@ -386,7 +432,7 @@ async fn try_fetch_map_kachina_metadata(
     };
     let mut penalties = crate::models::FlowPenalties::default();
 
-    for _ in 0..3 {
+    for _ in 0..2 {
         let Ok(flow_result) = flow_service
             .execute_flow(
                 &target,
@@ -423,28 +469,20 @@ async fn try_fetch_map_kachina_metadata(
             return Ok(MapMetadataAttempt::FallbackToRange);
         };
 
-        let probe = server_impl
-            .fetch_small_file_with_timeout(
+        if let Some((manifest, body)) = flow_service
+            .extent_maps()
+            .fetch_from_server(
+                flow_service.data_store(),
+                &validated_resid,
+                &effective_version,
+                &server_id,
                 server_config,
+                server_impl,
                 &spec.manifest_path,
-                Some(flow_service.data_store()),
-                crate::modules::extent_map::EXTENT_MAP_MAX_BYTES,
-                std::time::Duration::from_secs(6),
             )
-            .await;
-
-        if let Some(body) = probe.body.as_deref().filter(|_| probe.is_alive)
-            && let Ok(manifest) = flow_service
-                .extent_maps()
-                .store_bytes(
-                    flow_service.data_store(),
-                    &validated_resid,
-                    &effective_version,
-                    body,
-                )
-                .await
+            .await
         {
-            return match project_kachina_metadata_from_manifest(body, manifest.size) {
+            return match project_kachina_metadata_from_manifest(&body, manifest.size) {
                 Ok(Some(meta)) => Ok(MapMetadataAttempt::Projected(meta)),
                 Ok(None) => Ok(MapMetadataAttempt::NotKachina),
                 Err(reason) => Err(DfsError::internal_error(format!(
@@ -453,13 +491,6 @@ async fn try_fetch_map_kachina_metadata(
             };
         }
 
-        crate::modules::extent_map::ExtentMapStore::mark_manifest_dead(
-            flow_service.data_store(),
-            &server_id,
-            &spec.manifest_path,
-            probe.observed_cert_hash,
-        )
-        .await;
         penalties.banned.push(server_id);
     }
 
@@ -591,10 +622,14 @@ pub fn parse_index_data(index_data: &[u8], index_start: u32) -> Value {
                     ]);
                     idx_offset += 4;
 
+                    let abs_offset = index_start.saturating_add(file_offset);
+                    let header_size = 10u32.saturating_add(file_name.len() as u32);
+                    let raw_offset = abs_offset.saturating_sub(header_size);
+
                     index_map[&file_name] = json!({
                         "name": file_name,
-                        "offset": index_start + file_offset,
-                        "raw_offset": 0,
+                        "offset": abs_offset,
+                        "raw_offset": raw_offset,
                         "size": file_size
                     });
                 }
@@ -673,7 +708,22 @@ pub async fn parse_kachina_metadata(
         .as_u64()
         .ok_or_else(|| "Missing or invalid metadata_size in header".to_string())?
         as u32;
-    let data_end = index_start + index_sz + config_sz + theme_sz + metadata_sz;
+    let data_end = index_start
+        .checked_add(index_sz)
+        .and_then(|sum| sum.checked_add(config_sz))
+        .and_then(|sum| sum.checked_add(theme_sz))
+        .and_then(|sum| sum.checked_add(metadata_sz))
+        .ok_or_else(|| "Integer overflow when calculating data_end".to_string())?;
+    let installer_end = index_start
+        .checked_add(config_sz)
+        .and_then(|sum| sum.checked_add(theme_sz))
+        .ok_or_else(|| "Integer overflow when calculating installer_end".to_string())?;
+
+    if data_end <= index_start {
+        return Ok(None);
+    }
+
+    let expected_index_len = (data_end - index_start) as usize;
 
     // 下载索引数据
     let index_data = fetch_file_range(
@@ -686,17 +736,57 @@ pub async fn parse_kachina_metadata(
     )
     .await?;
 
-    // 解析索引数据
-    let segments = parse_index_data(&index_data, index_start);
+    decode_legacy_index_payload(
+        &index_data,
+        expected_index_len,
+        index_start,
+        index_sz,
+        metadata_sz,
+        installer_end,
+    )
+    .map(Some)
+}
 
-    Ok(Some(KachinaMetadata {
+fn decode_legacy_index_payload(
+    index_data: &[u8],
+    expected_index_len: usize,
+    index_start: u32,
+    index_sz: u32,
+    metadata_sz: u32,
+    installer_end: u32,
+) -> DfsResult<KachinaMetadata> {
+    if index_data.len() < expected_index_len {
+        return Err(DfsError::NetworkError {
+            reason: format!(
+                "Truncated Kachina index range: expected {expected_index_len} bytes, got {}",
+                index_data.len()
+            ),
+        });
+    }
+
+    let segments = parse_index_data(&index_data[..expected_index_len], index_start);
+
+    if index_sz > 0 && segments.get("index").is_none() {
+        return Err(DfsError::SerializationError {
+            reason: "Kachina header declared non-empty index, but \\0INDEX segment is missing"
+                .to_string(),
+        });
+    }
+    if metadata_sz > 0 && segments.get("metadata").is_none() {
+        return Err(DfsError::SerializationError {
+            reason: "Kachina header declared non-empty metadata, but \\0META segment is missing"
+                .to_string(),
+        });
+    }
+
+    Ok(KachinaMetadata {
         index: segments.get("index").cloned().unwrap_or_else(|| json!({})),
         metadata: segments
             .get("metadata")
             .cloned()
             .unwrap_or_else(|| json!({})),
-        installer_end: index_start + config_sz + theme_sz,
-    }))
+        installer_end,
+    })
 }
 
 #[cfg(test)]
@@ -708,11 +798,31 @@ mod tests {
     use std::collections::HashMap;
 
     #[tokio::test]
-    async fn fetch_file_range_slices_200_ok_origins_and_handles_tiny_416() {
+    async fn fetch_file_range_enforces_206_and_content_range_start_and_handles_tiny_416() {
         let app = Router::new()
             .route(
                 "/full200.bin",
                 get(|| async { (StatusCode::OK, vec![42u8; 2048]) }),
+            )
+            .route(
+                "/wrong_start.bin",
+                get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(axum::http::header::CONTENT_RANGE, "bytes 0-199/2048")],
+                        vec![7u8; 200],
+                    )
+                }),
+            )
+            .route(
+                "/valid206.bin",
+                get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(axum::http::header::CONTENT_RANGE, "bytes 500-699/2048")],
+                        vec![9u8; 200],
+                    )
+                }),
             )
             .route(
                 "/tiny.bin",
@@ -752,7 +862,12 @@ mod tests {
             }],
             tier: 0,
         }];
-        for (rid, path) in [("r200", "/full200.bin"), ("rtiny", "/tiny.bin")] {
+        for (rid, path) in [
+            ("r200", "/full200.bin"),
+            ("rwrong", "/wrong_start.bin"),
+            ("r206", "/valid206.bin"),
+            ("rtiny", "/tiny.bin"),
+        ] {
             let mut v = HashMap::new();
             v.insert("default".to_string(), path.to_string());
             let mut versions = HashMap::new();
@@ -782,20 +897,51 @@ mod tests {
         }
 
         let env = TestEnvironment::with_config(cfg).await;
-        env.app_context
-            .data_store
-            .set_health_info(
-                "origin",
-                "/tiny.bin",
-                &crate::modules::server::HealthInfo::connectivity(true, Some(0)),
-            )
-            .await
-            .unwrap();
+        for path in [
+            "/full200.bin",
+            "/wrong_start.bin",
+            "/valid206.bin",
+            "/tiny.bin",
+        ] {
+            env.app_context
+                .data_store
+                .set_health_info(
+                    "origin",
+                    path,
+                    &crate::modules::server::HealthInfo::connectivity(true, Some(2048)),
+                )
+                .await
+                .unwrap();
+        }
+
+        let err_200 = fetch_file_range(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "r200",
+            "1.0.0",
+            None,
+            Some(vec![(500, 699)]),
+        )
+        .await
+        .expect_err("200 OK on ranged request must be rejected");
+        assert!(err_200.to_string().contains("expected 206 Partial Content"));
+
+        let err_mismatch = fetch_file_range(
+            &env.app_context.shared_config,
+            &env.services.flow_service,
+            "rwrong",
+            "1.0.0",
+            None,
+            Some(vec![(500, 699)]),
+        )
+        .await
+        .expect_err("mismatched Content-Range start must be rejected");
+        assert!(err_mismatch.to_string().contains("does not match"));
 
         let slice = fetch_file_range(
             &env.app_context.shared_config,
             &env.services.flow_service,
-            "r200",
+            "r206",
             "1.0.0",
             None,
             Some(vec![(500, 699)]),
@@ -818,13 +964,69 @@ mod tests {
         handle.abort();
     }
 
+    #[test]
+    fn legacy_index_computes_raw_offset_and_rejects_truncated_or_missing_segments() {
+        let mut seg = Vec::new();
+        seg.extend_from_slice(b"!IN\0");
+        seg.extend_from_slice(&(6u16.to_be_bytes()));
+        seg.extend_from_slice(b"\0INDEX");
+        let name = b"app.dll";
+        let mut idx_body = Vec::new();
+        idx_body.push(name.len() as u8);
+        idx_body.extend_from_slice(name);
+        idx_body.extend_from_slice(&4096u32.to_be_bytes());
+        idx_body.extend_from_slice(&200u32.to_be_bytes());
+        seg.extend_from_slice(&(idx_body.len() as u32).to_be_bytes());
+        seg.extend_from_slice(&idx_body);
+
+        let parsed = decode_legacy_index_payload(&seg, seg.len(), 1000, 1, 0, 1000).unwrap();
+        let entry = &parsed.index["app.dll"];
+        assert_eq!(entry["offset"], 1200);
+        assert_eq!(entry["raw_offset"], 1200 - (10 + name.len() as u32));
+        assert_eq!(entry["size"], 4096);
+
+        assert!(decode_legacy_index_payload(&seg[..4], seg.len(), 1000, 1, 0, 1000).is_err());
+        assert!(decode_legacy_index_payload(&[0u8; 32], 32, 1000, 16, 0, 1000).is_err());
+        assert!(decode_legacy_index_payload(&seg, seg.len(), 1000, 1, 16, 1000).is_err());
+    }
+
     #[tokio::test]
     async fn map_metadata_distinguishes_non_kachina_and_corrupt_projection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let cas_hits = std::sync::Arc::new(AtomicUsize::new(0));
         let cas_hits_route = cas_hits.clone();
+        let kachina_full_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let kachina_hits_route = kachina_full_hits.clone();
         let app = Router::new()
+            .route(
+                "/valid/1.0.0.json",
+                get(move |headers: axum::http::HeaderMap| {
+                    let hits = kachina_hits_route.clone();
+                    async move {
+                        let body = serde_json::to_string(&json!({
+                            "size": 4096,
+                            "installer_end": 512,
+                            "index": {},
+                            "metadata": { "tag_name": "1.0.0" },
+                            "extents": [{ "offset": 0, "len": 4096, "phys_offset": 0, "path": "cas/tiny" }]
+                        }))
+                        .unwrap();
+                        if headers.get("range").is_none() {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        }
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(
+                                axum::http::header::CONTENT_RANGE,
+                                format!("bytes 0-{}/{}", body.len() - 1, body.len()),
+                            )],
+                            body,
+                        )
+                    }
+                }),
+            )
             .route(
                 "/plain/1.0.0.json",
                 get(|| async {
@@ -896,6 +1098,7 @@ mod tests {
         }];
 
         for (id, path) in [
+            ("map_valid", "map:/valid/1.0.0.json"),
             ("map_plain", "map:/plain/1.0.0.json"),
             ("map_corrupt", "map:/corrupt/1.0.0.json"),
         ] {
@@ -928,6 +1131,39 @@ mod tests {
         }
 
         let env = TestEnvironment::with_config(cfg).await;
+        env.app_context
+            .data_store
+            .set_health_info(
+                "origin",
+                "/valid/1.0.0.json",
+                &crate::modules::server::HealthInfo::connectivity(true, Some(256)),
+            )
+            .await
+            .unwrap();
+
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let ctx = env.app_context.clone();
+                tokio::spawn(async move {
+                    crate::routes::resource::metadata::handle_metadata_request_unified(
+                        "map_valid".to_string(),
+                        None,
+                        true,
+                        ctx,
+                    )
+                    .await
+                    .unwrap()
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(
+            kachina_full_hits.load(Ordering::SeqCst),
+            1,
+            "16 concurrent cold ?with_metadata=1 calls must share 1 origin manifest GET"
+        );
 
         let plain = parse_kachina_metadata(
             &env.app_context.shared_config,
