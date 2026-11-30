@@ -211,6 +211,17 @@ resources:
     legacy_client_support: false
     legacy_client_full_range: false
     
+    # Resource-level custom response headers (merged case-insensitively over the
+    # top-level `header:` map; resource entries win). An empty string value removes
+    # a header inherited from the global map. Overriding transport-reserved headers
+    # (content-length, transfer-encoding, location, connection, host) or using
+    # invalid names/values fails config load. When the effective headers include
+    # access-control-allow-origin, OPTIONS preflight on the resource routes answers
+    # 204 with these headers instead of 405.
+    header:
+      access-control-allow-origin: "*"
+      x-frame-options: DENY
+    
     # Dynamic version provider
     version_provider:
       type: plugin

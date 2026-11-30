@@ -567,6 +567,12 @@ pub struct ResourceConfig {
     /// Seconds to tolerate a version-file split (rolling deploy). 0 fails immediately.
     #[serde(default = "default_version_file_split_ttl")]
     pub version_file_split_ttl: u32,
+    /// 资源级自定义 HTTP 响应头。与全局 `header` 按大小写不敏感合并，资源级覆盖全局同名头；
+    /// 值为空字符串 `""` 表示移除全局继承下来的同名头（最终不输出该头）。
+    /// 非法头名/值、覆写传输保留头（`content-length`、`transfer-encoding`、`location`、
+    /// `connection`、`host`）在配置加载阶段直接报错。
+    #[serde(default)]
+    pub header: HashMap<String, String>,
 }
 impl<'js> IntoJs<'js> for ResourceConfig {
     fn into_js(self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
@@ -644,9 +650,18 @@ pub struct AppConfig {
     /// 本字段而不是自行判定。
     #[serde(default, skip)]
     pub pruned_flow_server_refs: Vec<(String, String)>,
+    /// 全局自定义 HTTP 响应头，对该实例下所有资源生效；资源级 `header` 可覆盖或移除同名头。
+    /// 值为空字符串的全局条目在合并前直接丢弃（永不输出空值头）。
+    #[serde(default)]
+    pub header: HashMap<String, String>,
     /// 加载时读到的配置文件原文；热重载后换成新文件。
     #[serde(default, skip)]
     pub config_yaml: String,
+    /// 每个资源预解析好的最终生效响应头，键为资源 id。
+    /// 在 `AppConfig::load` / `finalize_headers` 中计算，避免请求热路径重复解析；
+    /// 直接以字面量构造配置的测试须自行调用 `finalize_headers`。
+    #[serde(default, skip)]
+    pub resolved_headers: HashMap<String, Vec<(axum::http::HeaderName, axum::http::HeaderValue)>>,
 }
 
 impl<'js> IntoJs<'js> for AppConfig {
@@ -668,7 +683,123 @@ impl<'js> IntoJs<'js> for AppConfig {
     }
 }
 
+/// 传输保留头：覆写会破坏 HTTP 响应结构，配置中出现即拒绝加载（不论值是否为空）。
+pub const RESERVED_RESPONSE_HEADERS: [&str; 5] = [
+    "content-length",
+    "transfer-encoding",
+    "location",
+    "connection",
+    "host",
+];
+
 impl AppConfig {
+    /// 合并校验并预解析每个资源最终生效的自定义响应头，写入 `resolved_headers`。
+    ///
+    /// 语义：
+    /// - header 名按大小写不敏感归一化（统一转小写后构造 `HeaderName`）；
+    /// - 资源级覆盖全局同名头；
+    /// - 资源级值为 `""` 时移除全局继承的同名头；全局值为 `""` 的条目合并前丢弃；
+    /// - 非法头名/值、传输保留头（[`RESERVED_RESPONSE_HEADERS`]）出现即报错，不静默忽略。
+    ///
+    /// 返回 `(错误列表, 警告列表)`；有错误时调用方应拒绝加载。`resolved_headers` 只有在无错误
+    /// 时才完整可信，出错时也会被部分填充但不应投入使用。
+    pub fn finalize_headers(&mut self) -> (Vec<String>, Vec<String>) {
+        let mut errors = Vec::new();
+        let warnings = Vec::new();
+        let mut resolved = HashMap::new();
+
+        // 全局头先做一轮校验与归一化；空值条目直接丢弃（语义：全局不允许空值头输出，
+        // 与"移除"语义对齐——配置里写了空值就等于没写）。
+        let mut global: HashMap<String, String> = HashMap::new();
+        let mut global_seen: HashMap<String, &str> = HashMap::new();
+        for (name, value) in &self.header {
+            let lname = name.to_ascii_lowercase();
+            // 同作用域大小写重名是非确定性来源（HashMap 迭代无序），直接拒绝加载
+            if let Some(prev) = global_seen.get(&lname) {
+                errors.push(format!(
+                    "global header `{name}`: duplicates `{prev}` after case-insensitive normalization"
+                ));
+                continue;
+            }
+            global_seen.insert(lname.clone(), name.as_str());
+            if RESERVED_RESPONSE_HEADERS.contains(&lname.as_str()) {
+                errors.push(format!(
+                    "global header `{name}`: reserved response header `{lname}` must not be overridden"
+                ));
+                continue;
+            }
+            if let Err(e) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
+                errors.push(format!("global header `{name}`: invalid header name: {e}"));
+                continue;
+            }
+            if let Err(e) = axum::http::HeaderValue::from_str(value) {
+                errors.push(format!("global header `{name}`: invalid header value: {e}"));
+                continue;
+            }
+            if value.is_empty() {
+                continue;
+            }
+            global.insert(lname, value.clone());
+        }
+
+        for (resid, resource) in &self.resources {
+            let mut merged = global.clone();
+            let mut resource_seen: HashMap<String, &str> = HashMap::new();
+            for (name, value) in &resource.header {
+                let lname = name.to_ascii_lowercase();
+                if let Some(prev) = resource_seen.get(&lname) {
+                    errors.push(format!(
+                        "resource `{resid}` header `{name}`: duplicates `{prev}` after case-insensitive normalization"
+                    ));
+                    continue;
+                }
+                resource_seen.insert(lname.clone(), name.as_str());
+                if RESERVED_RESPONSE_HEADERS.contains(&lname.as_str()) {
+                    errors.push(format!(
+                        "resource `{resid}` header `{name}`: reserved response header `{lname}` must not be overridden"
+                    ));
+                    continue;
+                }
+                if let Err(e) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
+                    errors.push(format!(
+                        "resource `{resid}` header `{name}`: invalid header name: {e}"
+                    ));
+                    continue;
+                }
+                if let Err(e) = axum::http::HeaderValue::from_str(value) {
+                    errors.push(format!(
+                        "resource `{resid}` header `{name}`: invalid header value: {e}"
+                    ));
+                    continue;
+                }
+                if value.is_empty() {
+                    // 资源级空值 = 移除全局继承的同名头（即便全局没有也无副作用）
+                    merged.remove(&lname);
+                    continue;
+                }
+                merged.insert(lname, value.clone());
+            }
+
+            let mut list = Vec::with_capacity(merged.len());
+            for (name, value) in merged {
+                // 上方已校验，此处安全 unwrap
+                let hname = axum::http::HeaderName::from_bytes(name.as_bytes())
+                    .expect("header name already validated");
+                let hvalue = axum::http::HeaderValue::from_str(&value)
+                    .expect("header value already validated");
+                list.push((hname, hvalue));
+            }
+            // 排序保证输出顺序稳定，便于测试与排障
+            list.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            if !list.is_empty() {
+                resolved.insert(resid.clone(), list);
+            }
+        }
+
+        self.resolved_headers = resolved;
+        (errors, warnings)
+    }
+
     /// Get effective challenge configuration for a specific resource
     /// Resource-specific config overrides global config
     pub fn get_challenge_config(&self, resource_id: &str) -> &ChallengeConfig {
@@ -934,6 +1065,21 @@ impl AppConfig {
             return Err(anyhow::anyhow!(
                 "Map resource validation failed:\n{}",
                 map_errors.join("\n")
+            ));
+        }
+
+        // 自定义响应头合并校验与预解析；热重载同走本路径，错误配置会被整体拒绝
+        let (header_errors, header_warnings) = config.finalize_headers();
+        for w in &header_warnings {
+            warn!("{}", w);
+        }
+        if !header_errors.is_empty() {
+            for e in &header_errors {
+                error!("{}", e);
+            }
+            return Err(anyhow::anyhow!(
+                "Custom response header validation failed:\n{}",
+                header_errors.join("\n")
             ));
         }
 
@@ -1449,6 +1595,8 @@ cert_hash: "trust"
             server_impl: HashMap::new(),
             pruned_flow_server_refs: Vec::new(),
             config_yaml: String::new(),
+            header: HashMap::new(),
+            resolved_headers: HashMap::new(),
             internal: InternalConfig::default(),
         };
         let (errors, _warnings) = config.validate_servers_transport();
@@ -1521,6 +1669,7 @@ cert_hash: "trust"
             version_provider: None,
             version_files: vec![],
             version_file_split_ttl: 300,
+            header: HashMap::new(),
         };
 
         let resource_without_challenge = ResourceConfig {
@@ -1541,6 +1690,7 @@ cert_hash: "trust"
             version_provider: None,
             version_files: vec![],
             version_file_split_ttl: 300,
+            header: HashMap::new(),
         };
 
         resources.insert(
@@ -1563,6 +1713,8 @@ cert_hash: "trust"
             server_impl: HashMap::new(),
             pruned_flow_server_refs: Vec::new(),
             config_yaml: String::new(),
+            header: HashMap::new(),
+            resolved_headers: HashMap::new(),
             internal: InternalConfig::default(),
         };
 
@@ -1702,6 +1854,237 @@ resources:
                 .expand_flow_inserts()
                 .unwrap_err()
                 .contains("cannot be combined")
+        );
+    }
+
+    // ---- 自定义响应头（finalize_headers）----
+
+    fn header_test_config(global: &str, resource: &str) -> AppConfig {
+        // 资源级条目在 yaml 里需要比 `header:` 多两级缩进，调用方统一用两格书写、此处加深
+        let resource = resource
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        let yaml = format!(
+            r#"
+servers: {{}}
+plugins: {{}}
+header:
+{global}
+resources:
+  app:
+    versions: {{}}
+    tries: []
+    server: []
+    flow: []
+    header:
+{resource}
+"#
+        );
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    fn resolved(config: &AppConfig, resid: &str) -> Vec<(String, String)> {
+        config
+            .resolved_headers
+            .get(resid)
+            .map(|hs| {
+                hs.iter()
+                    .map(|(n, v)| (n.as_str().to_string(), v.to_str().unwrap().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn headers_merge_resource_overrides_global() {
+        let mut config = header_test_config(
+            "  X-Frame-Options: DENY\n  X-Global: global\n",
+            "  X-Global: resource\n  X-Resource: r1\n",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        let hs = resolved(&config, "app");
+        assert_eq!(
+            hs,
+            vec![
+                ("x-frame-options".to_string(), "DENY".to_string()),
+                ("x-global".to_string(), "resource".to_string()),
+                ("x-resource".to_string(), "r1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn headers_case_insensitive_merge() {
+        let mut config = header_test_config("  X-UPPER-case: a\n", "  x-upper-CASE: b\n");
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty());
+        assert_eq!(
+            resolved(&config, "app"),
+            vec![("x-upper-case".to_string(), "b".to_string())]
+        );
+    }
+
+    #[test]
+    fn headers_empty_resource_value_removes_global() {
+        let mut config = header_test_config(
+            "  X-Remove-Me: gone\n  X-Keep: yes\n",
+            "  X-Remove-Me: \"\"\n",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty());
+        assert_eq!(
+            resolved(&config, "app"),
+            vec![("x-keep".to_string(), "yes".to_string())]
+        );
+    }
+
+    #[test]
+    fn headers_empty_global_value_dropped() {
+        let mut config = header_test_config("  X-Empty: \"\"\n  X-Keep: yes\n", "");
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty());
+        assert_eq!(
+            resolved(&config, "app"),
+            vec![("x-keep".to_string(), "yes".to_string())]
+        );
+    }
+
+    #[test]
+    fn headers_no_headers_no_entry() {
+        let mut config = header_test_config("", "");
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty());
+        assert!(!config.resolved_headers.contains_key("app"));
+    }
+
+    #[test]
+    fn headers_reserved_names_rejected() {
+        for reserved in [
+            "content-length",
+            "transfer-encoding",
+            "location",
+            "connection",
+            "host",
+        ] {
+            // 全局层
+            let mut config = header_test_config(&format!("  {reserved}: x\n"), "");
+            let (errors, _) = config.finalize_headers();
+            assert!(
+                errors.iter().any(|e| e.contains(reserved)),
+                "global `{reserved}` should be rejected: {errors:?}"
+            );
+            // 资源层（大小写变体也须拦截）
+            let upper = reserved.to_uppercase();
+            let mut config = header_test_config("", &format!("  {upper}: x\n"));
+            let (errors, _) = config.finalize_headers();
+            assert!(
+                errors.iter().any(|e| e.contains(reserved)),
+                "resource `{upper}` should be rejected: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_invalid_name_rejected() {
+        let mut config = header_test_config("  \"bad name\": x\n", "");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("invalid header name")),
+            "space in name should be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn headers_invalid_value_rejected() {
+        // 头值中的换行/控制字符必须拒绝（CRLF 注入防护）
+        let mut config = header_test_config("", "  X-Bad: \"line1\\nline2\"\n");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("invalid header value")),
+            "newline in value should be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn headers_cors_entries_pass_through() {
+        let mut config = header_test_config(
+            "",
+            "  Access-Control-Allow-Origin: \"*\"\n  Access-Control-Allow-Headers: Content-Type\n",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty());
+        let hs = resolved(&config, "app");
+        assert!(
+            hs.iter()
+                .any(|(n, v)| n == "access-control-allow-origin" && v == "*")
+        );
+        assert!(
+            hs.iter()
+                .any(|(n, v)| n == "access-control-allow-headers" && v == "Content-Type")
+        );
+    }
+    #[test]
+    fn headers_same_scope_case_duplicates_rejected() {
+        // 全局作用域大小写重名 -> 拒绝
+        let mut config = header_test_config("  X-Mode: a\n  x-mode: b\n", "");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicates")),
+            "global case duplicate must be rejected: {errors:?}"
+        );
+
+        // 资源作用域大小写重名 -> 拒绝
+        let mut config = header_test_config("", "  X-Mode: a\n  x-mode: b\n");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicates")),
+            "resource case duplicate must be rejected: {errors:?}"
+        );
+
+        // 资源作用域重名且含空值冲突 -> 同样拒绝
+        let mut config = header_test_config(
+            "",
+            "  X-Mode: a
+  x-mode: \"\"
+",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicates")),
+            "resource duplicate with empty value must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn headers_cross_scope_case_variants_still_merge() {
+        // 跨作用域不受影响：全局 X-Mode + 资源 x-mode:"" -> 正常移除
+        let mut config = header_test_config(
+            "  X-Mode: a
+",
+            "  x-mode: \"\"
+",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty(), "cross-scope must pass: {errors:?}");
+        assert!(resolved(&config, "app").is_empty());
+
+        // 全局 X-Mode + 资源 x-mode: b -> 资源覆盖
+        let mut config = header_test_config("  X-Mode: a\n", "  x-mode: b\n");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.is_empty(),
+            "cross-scope override must pass: {errors:?}"
+        );
+        assert_eq!(
+            resolved(&config, "app"),
+            vec![("x-mode".to_string(), "b".to_string())]
         );
     }
 }

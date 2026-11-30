@@ -731,6 +731,8 @@ pub fn create_default_test_config() -> AppConfig {
     use crate::modules::server::ServerImpl;
 
     let mut config = AppConfig {
+        header: std::collections::HashMap::new(),
+        resolved_headers: std::collections::HashMap::new(),
         servers: HashMap::new(),
         resources: HashMap::new(),
         plugins: HashMap::new(),
@@ -818,6 +820,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // 添加测试资源
     let mut resource_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -858,6 +861,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // 添加前缀资源 game_assets
     let mut prefix_resource_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "3.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -898,6 +902,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // Free 前缀资源：sid 只做跨文件粘滞回退
     let mut free_prefix_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -941,6 +946,7 @@ pub fn create_default_test_config() -> AppConfig {
         .insert("free_assets".to_string(), free_prefix_config);
 
     let mut free_other_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -979,6 +985,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // 添加MD5挑战资源
     let mut md5_resource_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -1023,6 +1030,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // 添加SHA256挑战资源
     let mut sha256_resource_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -1067,6 +1075,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // 添加Web挑战资源
     let mut web_resource_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],
@@ -1111,6 +1120,7 @@ pub fn create_default_test_config() -> AppConfig {
 
     // 添加test_resource - 用于版本刷新测试，带有版本提供程序
     let mut test_resource_config = ResourceConfig {
+        header: std::collections::HashMap::new(),
         latest: "1.0.0".to_string(),
         versions: HashMap::new(),
         tries: vec![],

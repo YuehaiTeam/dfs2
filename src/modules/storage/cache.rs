@@ -182,6 +182,7 @@ mod tests {
 
     fn resource(cache_enabled: bool, resource_type: &str, subpaths: &[&str]) -> ResourceConfig {
         ResourceConfig {
+            header: std::collections::HashMap::new(),
             latest: "1.0.0".to_string(),
             versions: std::collections::HashMap::new(),
             tries: vec![],

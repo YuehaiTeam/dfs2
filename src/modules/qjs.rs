@@ -379,6 +379,8 @@ mod tests {
 
     async fn create_test_js_runner() -> JsRunner {
         let app_config = crate::config::AppConfig {
+            header: std::collections::HashMap::new(),
+            resolved_headers: std::collections::HashMap::new(),
             servers: HashMap::new(),
             resources: HashMap::new(),
             plugins: HashMap::new(),
