@@ -725,4 +725,26 @@ mod tests {
         assert_eq!(bytes_after, 5_000);
         assert_eq!(elapsed_after, 5 * 60 + 10);
     }
+
+    #[tokio::test]
+    async fn concurrent_flush_and_cache_miss_never_double_counts() {
+        let env = TestEnvironment::new().await;
+        let mut cache_service = env.app_context.bandwidth_cache_service.clone();
+        cache_service.cache_ttl = Duration::ZERO;
+        env.set_mock_unix_secs(Some(900_000 * 60 + 20)).await;
+
+        let mut expected_total = 0u64;
+        for _ in 0..25 {
+            expected_total += 1_000;
+            cache_service.record_bandwidth("race_node", 1_000).await;
+            let s_flush = cache_service.clone();
+            let s_read = cache_service.clone();
+            let (flush_res, read_res) = tokio::join!(
+                s_flush.flush_pending_for_test(),
+                s_read.get_server_minutes_bandwidth("race_node", 5),
+            );
+            flush_res.unwrap();
+            assert_eq!(read_res.unwrap(), expected_total);
+        }
+    }
 }

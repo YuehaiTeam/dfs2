@@ -140,6 +140,7 @@ pub async fn get_cdn(
     // 使用SessionService统一处理flow执行
     let options = crate::models::FlowOptions {
         cdn_full_range: false,
+        raw_manifest: false,
     };
 
     let capabilities = compute_capabilities(

@@ -207,7 +207,7 @@ impl ConfigValidator {
             report.add_warning(w.clone());
         }
 
-        for e in config.validate_resources_map() {
+        for e in config.validate_map_resources() {
             report.add_error(e);
             report.config_valid = false;
         }

@@ -407,19 +407,18 @@ impl DataStoreBackend for MockDataStore {
         true
     }
 
-    async fn get_cached_metadata(&self, _key: &str) -> Result<Option<String>, String> {
-        // Mock实现：这里简化为返回空
-        Ok(None)
+    async fn get_cached_metadata(&self, key: &str) -> Result<Option<String>, String> {
+        self.get_string(&format!("metadata_cache:{key}")).await
     }
 
     async fn set_cached_metadata(
         &self,
-        _key: &str,
-        _value: &str,
-        _expires: u32,
+        key: &str,
+        value: &str,
+        expires: u32,
     ) -> Result<(), String> {
-        // Mock实现：这里不做实际存储
-        Ok(())
+        self.set_string(&format!("metadata_cache:{key}"), value, Some(expires))
+            .await
     }
 
     async fn get_string(&self, key: &str) -> Result<Option<String>, String> {
