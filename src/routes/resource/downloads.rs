@@ -308,7 +308,12 @@ pub async fn handle_download_request_unified(
             if stored_session.as_ref().is_some_and(|session| {
                 session.is_direct_expired(chrono::Utc::now().timestamp() as u64)
             }) {
-                ctx.session_service.remove_session(sid).await?;
+                // 过期淘汰统一收口：先落 session_timeout 再删除，历史记录不丢
+                crate::modules::analytics::session_logger::expire_session_with_timeout_log(
+                    &ctx.data_store,
+                    sid,
+                )
+                .await?;
                 stored_session = None;
             }
 

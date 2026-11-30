@@ -81,7 +81,12 @@ pub async fn handle_create_session_unified(
     let now = chrono::Utc::now().timestamp() as u64;
     let existing = match ctx.data_store.get_session(&req.sid).await? {
         Some(session) if session.is_direct_expired(now) => {
-            let _ = ctx.session_service.remove_session(&req.sid).await;
+            // 过期淘汰统一收口：先落 session_timeout 再删除，历史记录不丢
+            let _ = crate::modules::analytics::session_logger::expire_session_with_timeout_log(
+                &ctx.data_store,
+                &req.sid,
+            )
+            .await;
             None
         }
         other => other,

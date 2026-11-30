@@ -1016,6 +1016,15 @@ impl DataStoreBackend for RedisDataStore {
                 .await
                 .map_err(|e| e.to_string())?;
 
+            // 与 store_session/refresh_session 同一两阶段 TTL 口径：
+            // 业务到期后仍保留 cleanup_interval 供清理任务捕获，不得覆写回裸 3600s。
+            let session_ttl = self
+                .get_session(sid)
+                .await?
+                .as_ref()
+                .map(Self::session_ttl_seconds)
+                .unwrap_or(3600);
+
             let mut all_records: std::collections::HashMap<String, Vec<crate::models::CdnRecord>> =
                 existing_records
                     .and_then(|json| serde_json::from_str(&json).ok())
@@ -1032,7 +1041,7 @@ impl DataStoreBackend for RedisDataStore {
             // 写回Redis
             let records_json = serde_json::to_string(&all_records).map_err(|e| e.to_string())?;
             pipe.hset(&session_key, "cdn_records", records_json);
-            pipe.expire(&session_key, 3600);
+            pipe.expire(&session_key, session_ttl);
         }
 
         // 2. 批量更新带宽统计
@@ -1338,6 +1347,43 @@ impl RedisDataStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_write_ttl_uses_two_phase_for_chunk_sessions() {
+        // batch_write_cdn_and_bandwidth 必须与 store/refresh 共用同一两阶段 TTL：
+        // 新鲜 Chunk 会话的 Redis TTL = expires_at - now + cleanup_interval（默认 3600+300），
+        // 绝不能退回裸 3600，否则业务到期即被 Redis 淘汰、清理任务扫不到。
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut session = crate::models::Session {
+            resource_id: "r".into(),
+            version: "1.0.0".into(),
+            chunks: vec![],
+            sub_path: None,
+            cdn_records: Default::default(),
+            extras: serde_json::json!({}),
+            created_at: now,
+            kind: crate::models::SessionKind::Chunk,
+            expires_at: Some(crate::models::Session::chunk_expires_at(now)),
+        };
+        let ttl = super::RedisDataStore::session_ttl_seconds(&session) as u64;
+        let cleanup = super::RedisDataStore::cleanup_interval_seconds();
+        // 两阶段：明显大于裸 3600（业务 TTL）
+        assert!(
+            ttl > crate::models::Session::CHUNK_TTL_SECONDS,
+            "chunk session ttl {ttl} must exceed bare {}",
+            crate::models::Session::CHUNK_TTL_SECONDS
+        );
+        assert!(ttl <= crate::models::Session::CHUNK_TTL_SECONDS + cleanup + 2);
+
+        // 已过业务期但仍在清理窗口内的会话：TTL 只剩 cleanup 余量但有下限
+        session.expires_at = Some(now.saturating_sub(100));
+        let ttl_after = super::RedisDataStore::session_ttl_seconds(&session) as u64;
+        assert!(
+            ttl_after >= 60,
+            "expired session keeps floor ttl, got {ttl_after}"
+        );
+        assert!(ttl_after <= cleanup + 2);
+    }
+
     use crate::tests::mocks::MockDataStore;
     use std::collections::HashMap;
     use std::sync::Arc;

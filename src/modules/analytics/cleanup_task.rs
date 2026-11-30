@@ -110,7 +110,8 @@ impl SessionCleanupTask {
         client_ip: IpAddr,
         user_agent: Option<String>,
     ) -> Result<(), String> {
-        // 记录超时日志（带出会话保存的 UA）
+        // 与访问时淘汰共用同一收口语义：先落 session_timeout（带 UA）再删除。
+        // 此处沿用 scan 已提取的 ip/ua 直接落盘，避免重复读 session。
         if let Err(e) = self
             .logger
             .log_session_timeout(session_id, resource_id, client_ip, user_agent)

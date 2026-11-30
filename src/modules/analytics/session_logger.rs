@@ -478,6 +478,52 @@ fn log_chunk_ids(stats: &SessionStats) -> Vec<String> {
     ids
 }
 
+/// 访问时过期淘汰的统一收口：先按 session_timeout 落盘再删除会话。
+///
+/// 后台清理任务与请求路径（下载/会话重建）共用此 helper，保证已过期会话里的
+/// 下载历史不被静默销毁。读取-落盘-删除序列非原子，与后台清理并发时极端情况下
+/// 可能重复落一条；反向（丢失）绝不会发生，方向上优于静默销毁。
+pub async fn expire_session_with_timeout_log(
+    data_store: &crate::modules::storage::data_store::DataStore,
+    session_id: &str,
+) -> Result<(), String> {
+    use std::net::IpAddr;
+
+    let session = match data_store.get_session(session_id).await? {
+        Some(session) => session,
+        None => return Ok(()),
+    };
+
+    let client_ip: Option<IpAddr> = session
+        .extras
+        .get("client_ip")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok());
+    let user_agent = session
+        .extras
+        .get("user_agent")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if let Some(ip) = client_ip {
+        let logger = SessionLogger::new(data_store.clone());
+        if let Err(e) = logger
+            .log_session_timeout(session_id, &session.resource_id, ip, user_agent)
+            .await
+        {
+            // 落盘失败不阻塞淘汰，但记错误日志
+            tracing::error!("Failed to log session_timeout for {}: {}", session_id, e);
+        }
+    } else {
+        tracing::warn!(
+            "Expiring session {} without client_ip in extras; timeout log skipped",
+            session_id
+        );
+    }
+
+    data_store.remove_session(session_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
