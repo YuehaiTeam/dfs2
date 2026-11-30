@@ -875,6 +875,7 @@ mod tests {
             cfg.resources.insert(
                 rid.to_string(),
                 crate::config::ResourceConfig {
+                    header: std::collections::HashMap::new(),
                     latest: "1.0.0".to_string(),
                     versions,
                     tries: vec![],
@@ -1109,6 +1110,7 @@ mod tests {
             cfg.resources.insert(
                 id.to_string(),
                 crate::config::ResourceConfig {
+                    header: std::collections::HashMap::new(),
                     latest: "1.0.0".to_string(),
                     versions,
                     tries: vec![],

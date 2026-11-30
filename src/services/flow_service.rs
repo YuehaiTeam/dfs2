@@ -3710,6 +3710,7 @@ mod tests {
 
         // Resource using h3_pinned server
         let mut h3_resource = ResourceConfig {
+            header: std::collections::HashMap::new(),
             latest: "1.0.0".to_string(),
             versions: HashMap::new(),
             tries: vec![],
@@ -3745,6 +3746,7 @@ mod tests {
 
         // Resource using mixed pool (h3 + regular)
         let mut mixed_resource = ResourceConfig {
+            header: std::collections::HashMap::new(),
             latest: "1.0.0".to_string(),
             versions: HashMap::new(),
             tries: vec![],
@@ -3819,6 +3821,7 @@ mod tests {
         }
 
         let mut resource = ResourceConfig {
+            header: std::collections::HashMap::new(),
             latest: "1.0.0".to_string(),
             versions: HashMap::new(),
             tries: vec![],
@@ -5137,6 +5140,7 @@ mod tests {
         cfg.resources.insert(
             "bgi_split".to_string(),
             crate::config::ResourceConfig {
+                header: std::collections::HashMap::new(),
                 latest: "1.0.0".to_string(),
                 versions,
                 tries: vec![],
