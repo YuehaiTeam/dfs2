@@ -47,7 +47,13 @@ pub async fn resource_header_middleware(
     request: Request,
     next: Next,
 ) -> AxumResponse {
-    let resid = extract_resid_from_path(request.uri().path()).map(str::to_owned);
+    // Axum handler 的 Path(resid) 会 percent-decode，中间件必须对齐同一口径，
+    // 否则编码 resid（如 `release%20notes`）查不到预解析头、OPTIONS 也无法拦截。
+    // 非法 UTF-8/非法编码段保留原文——查不到配置自然原样放行。
+    let resid = extract_resid_from_path(request.uri().path()).map(|raw| {
+        crate::modules::network::ssh_middleware::percent_decode(raw)
+            .unwrap_or_else(|_| raw.to_string())
+    });
     let headers = {
         let config = ctx.shared_config.load();
         resid
@@ -431,6 +437,53 @@ mod header_tests {
             )
             .await
             .unwrap();
+        assert_eq!(hdr(&response, "x-resource"), Some("r"));
+    }
+    /// 复制 free_other 配置为带空格的 resid，验证 percent-decode 对齐
+    async fn build_spaced_resid_app(entries: &[(&str, &str)]) -> axum::Router {
+        let mut config = create_default_test_config();
+        let spaced = config.resources.get("free_other").unwrap().clone();
+        config.resources.insert("release notes".to_string(), spaced);
+        config.resources.get_mut("release notes").unwrap().header = entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty(), "test config must validate: {errors:?}");
+        let env = TestEnvironment::with_config(config).await;
+        routes()
+            .layer(axum::middleware::from_fn(insert_test_real_connect_info))
+            .layer(axum::Extension(env.app_context))
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_resid_carries_headers() {
+        let app = build_spaced_resid_app(&[("X-Resource", "r")]).await;
+        let response = app
+            .oneshot(get("/download/release%20notes?sid=mw-spaced-sid"))
+            .await
+            .unwrap();
+        // handler 与中间件使用同一 decode 口径：自定义头必须存在
+        assert_eq!(hdr(&response, "x-resource"), Some("r"));
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_resid_options_preflight_204() {
+        let app =
+            build_spaced_resid_app(&[("Access-Control-Allow-Origin", "*"), ("X-Resource", "r")])
+                .await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/download/release%20notes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(hdr(&response, "access-control-allow-origin"), Some("*"));
         assert_eq!(hdr(&response, "x-resource"), Some("r"));
     }
 }

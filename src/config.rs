@@ -711,8 +711,17 @@ impl AppConfig {
         // 全局头先做一轮校验与归一化；空值条目直接丢弃（语义：全局不允许空值头输出，
         // 与"移除"语义对齐——配置里写了空值就等于没写）。
         let mut global: HashMap<String, String> = HashMap::new();
+        let mut global_seen: HashMap<String, &str> = HashMap::new();
         for (name, value) in &self.header {
             let lname = name.to_ascii_lowercase();
+            // 同作用域大小写重名是非确定性来源（HashMap 迭代无序），直接拒绝加载
+            if let Some(prev) = global_seen.get(&lname) {
+                errors.push(format!(
+                    "global header `{name}`: duplicates `{prev}` after case-insensitive normalization"
+                ));
+                continue;
+            }
+            global_seen.insert(lname.clone(), name.as_str());
             if RESERVED_RESPONSE_HEADERS.contains(&lname.as_str()) {
                 errors.push(format!(
                     "global header `{name}`: reserved response header `{lname}` must not be overridden"
@@ -735,8 +744,16 @@ impl AppConfig {
 
         for (resid, resource) in &self.resources {
             let mut merged = global.clone();
+            let mut resource_seen: HashMap<String, &str> = HashMap::new();
             for (name, value) in &resource.header {
                 let lname = name.to_ascii_lowercase();
+                if let Some(prev) = resource_seen.get(&lname) {
+                    errors.push(format!(
+                        "resource `{resid}` header `{name}`: duplicates `{prev}` after case-insensitive normalization"
+                    ));
+                    continue;
+                }
+                resource_seen.insert(lname.clone(), name.as_str());
                 if RESERVED_RESPONSE_HEADERS.contains(&lname.as_str()) {
                     errors.push(format!(
                         "resource `{resid}` header `{name}`: reserved response header `{lname}` must not be overridden"
@@ -2011,6 +2028,63 @@ resources:
         assert!(
             hs.iter()
                 .any(|(n, v)| n == "access-control-allow-headers" && v == "Content-Type")
+        );
+    }
+    #[test]
+    fn headers_same_scope_case_duplicates_rejected() {
+        // 全局作用域大小写重名 -> 拒绝
+        let mut config = header_test_config("  X-Mode: a\n  x-mode: b\n", "");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicates")),
+            "global case duplicate must be rejected: {errors:?}"
+        );
+
+        // 资源作用域大小写重名 -> 拒绝
+        let mut config = header_test_config("", "  X-Mode: a\n  x-mode: b\n");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicates")),
+            "resource case duplicate must be rejected: {errors:?}"
+        );
+
+        // 资源作用域重名且含空值冲突 -> 同样拒绝
+        let mut config = header_test_config(
+            "",
+            "  X-Mode: a
+  x-mode: \"\"
+",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicates")),
+            "resource duplicate with empty value must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn headers_cross_scope_case_variants_still_merge() {
+        // 跨作用域不受影响：全局 X-Mode + 资源 x-mode:"" -> 正常移除
+        let mut config = header_test_config(
+            "  X-Mode: a
+",
+            "  x-mode: \"\"
+",
+        );
+        let (errors, _) = config.finalize_headers();
+        assert!(errors.is_empty(), "cross-scope must pass: {errors:?}");
+        assert!(resolved(&config, "app").is_empty());
+
+        // 全局 X-Mode + 资源 x-mode: b -> 资源覆盖
+        let mut config = header_test_config("  X-Mode: a\n", "  x-mode: b\n");
+        let (errors, _) = config.finalize_headers();
+        assert!(
+            errors.is_empty(),
+            "cross-scope override must pass: {errors:?}"
+        );
+        assert_eq!(
+            resolved(&config, "app"),
+            vec![("x-mode".to_string(), "b".to_string())]
         );
     }
 }
