@@ -20,9 +20,11 @@ impl SessionLogger {
         Self { redis }
     }
 
-    /// 记录正常完成的 Session
-    pub async fn log_session_completed(
+    /// 按结束状态记录 Session：`session_completed` / `session_failed` /
+    /// `session_cancelled`（后台超时走 `log_session_timeout`，不在此列）
+    pub async fn log_session_end(
         &self,
+        log_type: &str,
         session_id: &str,
         resource_id: &str,
         client_ip: IpAddr,
@@ -38,7 +40,7 @@ impl SessionLogger {
         if let Some(stats) = session_stats {
             let session_log = self
                 .build_session_log(
-                    "session_completed",
+                    log_type,
                     Some(session_id.to_string()),
                     resource_id,
                     client_ip,
@@ -350,19 +352,31 @@ fn assemble_session_log(
                     wgt: Some(record.weight),
                     ts: record.timestamp,
                     pen: Some(record.skip_penalty),
-                    rsn: Some(
+                    rsn: record.rsn.clone().or(Some(
                         if record.skip_penalty {
                             "retry_fallback"
                         } else {
                             "flow_selected"
                         }
                         .to_string(),
-                    ),
+                    )),
                     ttfb: matched.as_ref().map(|i| i.ttfb),
                     time: matched.as_ref().map(|i| i.time),
-                    size: matched.as_ref().map(|i| i.size),
+                    // insight 实报字节优先；无 insight 时仅对带显式 mode 的合成记录
+                    //（如并入 session 的缓存命中）透传 record.size——普通调度记录的
+                    // size 是估算值，沿用旧行为不落盘。
+                    size: matched.as_ref().map(|i| i.size).or_else(|| {
+                        if record.mode.is_some() {
+                            record.size.and_then(|size| u32::try_from(size).ok())
+                        } else {
+                            None
+                        }
+                    }),
                     err: matched.as_ref().and_then(|i| i.error.clone()),
-                    mode: matched.as_ref().and_then(|i| i.mode.clone()),
+                    mode: record
+                        .mode
+                        .clone()
+                        .or(matched.as_ref().and_then(|i| i.mode.clone())),
                 }
             })
             .collect();
@@ -484,6 +498,8 @@ mod tests {
 
     fn record(url: &str, server: &str) -> CdnRecord {
         CdnRecord {
+            mode: None,
+            rsn: None,
             url: url.to_string(),
             server_id: Some(server.to_string()),
             skip_penalty: false,
@@ -663,5 +679,43 @@ mod tests {
             "https://cdn.example/bgi/cas/abc?sig=1",
             "https://cdn.example/bgi/cas/abc?sig=2#range=100-299"
         ));
+    }
+    #[test]
+    fn cache_hit_record_fields_survive_assembly() {
+        // 并入 session 的缓存命中记录：mode/rsn/srv/size 必须完整透传到 session 日志
+        let mut rec = record("cache://game_assets/3.0.0", "origin-server");
+        rec.mode = Some("cache".to_string());
+        rec.rsn = Some("cache_hit".to_string());
+        rec.size = Some(4096);
+        rec.weight = 0;
+        let stats = stats(
+            "3.0.0",
+            vec!["0-"],
+            HashMap::from([("a/one.bin:0-".into(), 1)]),
+            HashMap::from([("a/one.bin:0-".into(), vec![rec])]),
+        );
+        let log = assemble(&stats, None);
+        let file_chunk = chunk(&log, "a/one.bin:0-");
+        assert_eq!(file_chunk.cdns.len(), 1);
+        let cdn = &file_chunk.cdns[0];
+        assert_eq!(cdn.mode.as_deref(), Some("cache"));
+        assert_eq!(cdn.rsn.as_deref(), Some("cache_hit"));
+        assert_eq!(cdn.srv.as_deref(), Some("origin-server"));
+        assert_eq!(cdn.size, Some(4096));
+    }
+
+    #[test]
+    fn flow_record_rsn_still_derives_from_skip_penalty() {
+        // 无显式 rsn 的调度记录保持旧的推导语义，不受透传逻辑影响
+        let stats = stats(
+            "1.0.0",
+            vec!["0-"],
+            HashMap::from([("0-".into(), 1)]),
+            HashMap::from([("0-".into(), vec![record("https://cdn.example/f", "cdn1")])]),
+        );
+        let log = assemble(&stats, None);
+        let cdn = &chunk(&log, "0-").cdns[0];
+        assert_eq!(cdn.rsn.as_deref(), Some("flow_selected"));
+        assert_eq!(cdn.mode, None);
     }
 }

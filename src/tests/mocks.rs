@@ -518,7 +518,7 @@ impl DataStoreBackend for MockDataStore {
     async fn scan_expired_sessions(
         &self,
         _timeout_seconds: u64,
-    ) -> Result<Vec<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Vec<(String, String, std::net::IpAddr, Option<String>)>, String> {
         self.scan_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Vec::new())
@@ -550,6 +550,8 @@ impl DataStoreBackend for MockDataStore {
             cdn_records.insert(
                 first_chunk.clone(),
                 vec![crate::models::CdnRecord {
+                    mode: None,
+                    rsn: None,
                     url: "https://mock-cdn.com/file".to_string(),
                     server_id: Some("mock-server".to_string()),
                     skip_penalty: false,

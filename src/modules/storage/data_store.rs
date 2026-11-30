@@ -101,11 +101,11 @@ pub trait DataStoreBackend: Send + Sync {
         info: &HealthInfo,
     ) -> Result<(), String>;
 
-    // 新增：会话清理支持
+    // 新增：会话清理支持（返回 session_id、resource_id、client_ip 与会话保存的 user_agent）
     async fn scan_expired_sessions(
         &self,
         timeout_seconds: u64,
-    ) -> Result<Vec<(String, String, std::net::IpAddr)>, String>;
+    ) -> Result<Vec<(String, String, std::net::IpAddr, Option<String>)>, String>;
 
     // 新增：分离式内容缓存接口
     async fn get_cache_metadata(&self, key: &str) -> Result<Option<CacheMetadata>, String>;
@@ -432,8 +432,16 @@ impl DataStoreBackend for FileDataStore {
         Ok(Some(new_count))
     }
 
-    async fn refresh_session(&self, _sid: &str) -> Result<(), String> {
-        // 对于文件存储，不需要刷新过期时间
+    async fn refresh_session(&self, sid: &str) -> Result<(), String> {
+        // Chunk 会话续期同步顺延 expires_at（与 Redis 后端同口径）；
+        // Direct 会话固定到期不顺延。
+        if let Some(mut session) = self.get_session(sid).await?
+            && session.kind == crate::models::SessionKind::Chunk
+        {
+            let now = chrono::Utc::now().timestamp() as u64;
+            session.expires_at = Some(crate::models::Session::chunk_expires_at(now));
+            self.store_session(sid, &session).await?;
+        }
         Ok(())
     }
 
@@ -874,7 +882,7 @@ impl DataStoreBackend for FileDataStore {
     async fn scan_expired_sessions(
         &self,
         timeout_seconds: u64,
-    ) -> Result<Vec<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Vec<(String, String, std::net::IpAddr, Option<String>)>, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut expired_sessions = Vec::new();
@@ -987,7 +995,7 @@ impl FileDataStore {
     async fn get_file_session_info(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Option<(String, String, std::net::IpAddr, Option<String>)>, String> {
         // 读取会话文件
         if let Ok(Some(session)) = self.get_session(session_id).await {
             // 从 extras 中提取 client_ip
@@ -995,10 +1003,16 @@ impl FileDataStore {
                 && let Some(client_ip_str) = client_ip_value.as_str()
                 && let Ok(client_ip) = client_ip_str.parse::<std::net::IpAddr>()
             {
+                let user_agent = session
+                    .extras
+                    .get("user_agent")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 return Ok(Some((
                     session_id.to_string(),
                     session.resource_id,
                     client_ip,
+                    user_agent,
                 )));
             }
         }

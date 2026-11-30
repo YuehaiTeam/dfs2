@@ -175,4 +175,41 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn test_analyze_session_failed_cancelled_and_cache_records() {
+        // 新三态 log type 与并入 session 的 mode=cache 记录必须被分析命令正确接纳
+        let mut failed = create_test_session("session_failed", 1640995200, 1640995320);
+        let cancelled = create_test_session("session_cancelled", 1640995400, 1640995460);
+        // 并入 session 的缓存命中记录：mode=cache、rsn=cache_hit、srv 为供出节点
+        failed.chunks[0].cdns.push(CdnRecordLog {
+            url: "cache://test-resource/1.0.0".to_string(),
+            srv: Some("origin-01".to_string()),
+            wgt: None,
+            ts: 1640995250,
+            pen: Some(false),
+            rsn: Some("cache_hit".to_string()),
+            ttfb: None,
+            time: None,
+            size: Some(2048),
+            err: None,
+            mode: Some("cache".to_string()),
+        });
+
+        let result = analyze_sessions(vec![failed, cancelled]).unwrap();
+        assert_eq!(result.analysis_info.total_records, 2);
+        assert!(
+            result
+                .session_duration
+                .by_type
+                .contains_key("session_failed"),
+            "session_failed must appear in duration by_type"
+        );
+        assert!(
+            result
+                .session_duration
+                .by_type
+                .contains_key("session_cancelled"),
+            "session_cancelled must appear in duration by_type"
+        );
+    }
 }

@@ -63,9 +63,9 @@ impl SessionCleanupTask {
         info!("Found {} expired sessions", expired_sessions.len());
 
         // 处理每个过期的会话
-        for (session_id, resource_id, client_ip) in expired_sessions {
+        for (session_id, resource_id, client_ip, user_agent) in expired_sessions {
             if let Err(e) = self
-                .process_expired_session(&session_id, &resource_id, client_ip)
+                .process_expired_session(&session_id, &resource_id, client_ip, user_agent)
                 .await
             {
                 error!("Failed to process expired session {}: {}", session_id, e);
@@ -78,7 +78,9 @@ impl SessionCleanupTask {
     }
 
     /// 查找过期的会话
-    async fn find_expired_sessions(&self) -> Result<Vec<(String, String, IpAddr)>, String> {
+    async fn find_expired_sessions(
+        &self,
+    ) -> Result<Vec<(String, String, IpAddr, Option<String>)>, String> {
         let timeout_hours = self._get_session_timeout_hours();
         let timeout_seconds = timeout_hours * 3600;
 
@@ -106,11 +108,12 @@ impl SessionCleanupTask {
         session_id: &str,
         resource_id: &str,
         client_ip: IpAddr,
+        user_agent: Option<String>,
     ) -> Result<(), String> {
-        // 记录超时日志
+        // 记录超时日志（带出会话保存的 UA）
         if let Err(e) = self
             .logger
-            .log_session_timeout(session_id, resource_id, client_ip, None)
+            .log_session_timeout(session_id, resource_id, client_ip, user_agent)
             .await
         {
             error!("Failed to log timeout for session {}: {}", session_id, e);

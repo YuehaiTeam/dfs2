@@ -30,13 +30,12 @@ impl RedisDataStore {
     }
 
     fn session_ttl_seconds(session: &Session) -> i64 {
-        if session.kind == SessionKind::Direct {
+        // 两阶段过期：`expires_at` 是业务超时点，Redis 键在其后额外保留一个清理周期，
+        // 让清理任务必先于 Redis 回收扫描到，保证 session_timeout 100% 落盘。
+        // 无 expires_at 的旧格式 Chunk 会话回退固定 3600s（保持旧行为）。
+        if session.expires_at.is_some() {
             let now = chrono::Utc::now().timestamp() as u64;
-            let cleanup_interval = std::env::var("SESSION_CLEANUP_INTERVAL_MIN")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(5)
-                * 60;
+            let cleanup_interval = Self::cleanup_interval_seconds();
             return session
                 .expires_at
                 .unwrap_or(now)
@@ -45,6 +44,14 @@ impl RedisDataStore {
                 .max(60) as i64;
         }
         3600
+    }
+
+    fn cleanup_interval_seconds() -> u64 {
+        std::env::var("SESSION_CLEANUP_INTERVAL_MIN")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(5)
+            * 60
     }
 }
 
@@ -246,17 +253,36 @@ impl DataStoreBackend for RedisDataStore {
         let session_key = self.redis_key("session", sid);
         let counts_key = self.redis_key("counts", sid);
 
-        let ttl = self
-            .get_session(sid)
-            .await?
-            .map(|session| Self::session_ttl_seconds(&session))
+        let session = self.get_session(sid).await?;
+
+        let ttl = session
+            .as_ref()
+            .map(Self::session_ttl_seconds)
             .unwrap_or(3600);
 
-        // Direct session 使用固定到期时间，Chunk session 保持原有刷新行为。
-        let _: () = redis::pipe()
-            .atomic()
-            .expire(&session_key, ttl)
-            .expire(&counts_key, ttl)
+        // Direct session 固定到期不顺延；Chunk session 续期同步顺延 expires_at
+        // 与 Redis EXPIRE（业务超时从活跃点重新计 CHUNK_TTL_SECONDS）。
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        if let Some(session) = session.as_ref()
+            && session.kind == SessionKind::Chunk
+        {
+            let now = chrono::Utc::now().timestamp() as u64;
+            let new_expires_at = Session::chunk_expires_at(now);
+            pipe.hset(
+                &session_key,
+                "expires_at",
+                serde_json::to_string(&Some(new_expires_at)).map_err(|e| e.to_string())?,
+            );
+            let chunk_ttl = (Session::CHUNK_TTL_SECONDS + Self::cleanup_interval_seconds()) as i64;
+            pipe.expire(&session_key, chunk_ttl);
+            pipe.expire(&counts_key, chunk_ttl);
+        } else {
+            pipe.expire(&session_key, ttl);
+            pipe.expire(&counts_key, ttl);
+        }
+
+        let _: () = pipe
             .query_async(&mut conn)
             .await
             .map_err(|e| e.to_string())?;
@@ -1048,7 +1074,7 @@ impl DataStoreBackend for RedisDataStore {
     async fn scan_expired_sessions(
         &self,
         timeout_seconds: u64,
-    ) -> Result<Vec<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Vec<(String, String, std::net::IpAddr, Option<String>)>, String> {
         let mut conn = self
             .client
             .get_multiplexed_async_connection()
@@ -1260,7 +1286,7 @@ impl RedisDataStore {
     async fn get_session_info(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Option<(String, String, std::net::IpAddr, Option<String>)>, String> {
         let mut conn = self
             .client
             .get_multiplexed_async_connection()
@@ -1281,7 +1307,16 @@ impl RedisDataStore {
             && let Some(client_ip_str) = extras.get("client_ip").and_then(|v| v.as_str())
             && let Ok(client_ip) = client_ip_str.parse::<std::net::IpAddr>()
         {
-            return Ok(Some((session_id.to_string(), resource_id, client_ip)));
+            let user_agent = extras
+                .get("user_agent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            return Ok(Some((
+                session_id.to_string(),
+                resource_id,
+                client_ip,
+                user_agent,
+            )));
         }
 
         Ok(None)
@@ -1292,7 +1327,7 @@ impl RedisDataStore {
         &self,
         session_id: &str,
         _timeout_seconds: u64,
-    ) -> Result<Option<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Option<(String, String, std::net::IpAddr, Option<String>)>, String> {
         // 这里可以根据会话的创建时间来判断是否超时
         // 但由于当前实现中没有存储创建时间，我们暂时跳过这些会话
         // 在实际生产环境中，建议所有会话都设置TTL
@@ -1377,6 +1412,8 @@ mod tests {
             crate::modules::storage::data_store::BatchCdnRecord {
                 chunk_id: "0-1023".to_string(),
                 record: crate::models::CdnRecord {
+                    mode: None,
+                    rsn: None,
                     url: "https://test-cdn.com/file1".to_string(),
                     server_id: Some("server1".to_string()),
                     skip_penalty: false,
@@ -1388,6 +1425,8 @@ mod tests {
             crate::modules::storage::data_store::BatchCdnRecord {
                 chunk_id: "1024-2047".to_string(),
                 record: crate::models::CdnRecord {
+                    mode: None,
+                    rsn: None,
                     url: "https://test-cdn.com/file2".to_string(),
                     server_id: Some("server2".to_string()),
                     skip_penalty: false,
@@ -1438,5 +1477,40 @@ mod tests {
 
         // 验证结果
         assert!(result.is_ok());
+    }
+    fn chunk_session_with_expiry(expires_at: Option<u64>) -> crate::models::Session {
+        crate::models::Session {
+            resource_id: "res".to_string(),
+            version: "1.0".to_string(),
+            chunks: vec!["0-".to_string()],
+            sub_path: None,
+            cdn_records: std::collections::HashMap::new(),
+            extras: serde_json::json!({}),
+            created_at: 100,
+            kind: crate::models::SessionKind::Chunk,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn chunk_session_uses_two_phase_ttl() {
+        // 新格式 Chunk 会话：Redis EXPIRE = (expires_at - now) + cleanup_interval
+        let now = chrono::Utc::now().timestamp() as u64;
+        let session =
+            chunk_session_with_expiry(Some(crate::models::Session::chunk_expires_at(now)));
+        let ttl = super::RedisDataStore::session_ttl_seconds(&session);
+        let cleanup = super::RedisDataStore::cleanup_interval_seconds();
+        let expect = (crate::models::Session::CHUNK_TTL_SECONDS + cleanup) as i64;
+        assert!(
+            (ttl - expect).abs() <= 2,
+            "ttl {ttl} should be CHUNK_TTL + cleanup_interval ({expect})"
+        );
+    }
+
+    #[test]
+    fn legacy_chunk_session_without_expiry_falls_back_to_flat_ttl() {
+        // 旧格式 Chunk 会话（无 expires_at）保持固定 3600s 行为
+        let session = chunk_session_with_expiry(None);
+        assert_eq!(super::RedisDataStore::session_ttl_seconds(&session), 3600);
     }
 }

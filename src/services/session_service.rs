@@ -297,6 +297,8 @@ impl SessionService {
         // 7. 记录最终CDN结果
         if !flow_result.url.is_empty() {
             let cdn_record = CdnRecord {
+                mode: None,
+                rsn: None,
                 url: flow_result.url.clone(),
                 server_id: flow_result.selected_server_id.clone(),
                 skip_penalty: false, // 默认不跳过惩罚
@@ -344,6 +346,8 @@ impl SessionService {
 
         if !flow_result.url.is_empty() {
             let cdn_record = CdnRecord {
+                mode: None,
+                rsn: None,
                 url: flow_result.url.clone(),
                 server_id: flow_result.selected_server_id.clone(),
                 skip_penalty: false,
@@ -664,6 +668,8 @@ mod tests {
 
         // 添加CDN记录（一个会被惩罚，一个跳过惩罚）
         let penalty_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://penalty-server.com/file".to_string(),
             server_id: Some("penalty_server".to_string()),
             skip_penalty: false,
@@ -673,6 +679,8 @@ mod tests {
         };
 
         let skip_penalty_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://skip-server.com/file".to_string(),
             server_id: Some("skip_server".to_string()),
             skip_penalty: true, // 跳过惩罚
@@ -748,6 +756,8 @@ mod tests {
         let chunk_key = "0-1023";
 
         let cdn_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://final-server.com/file".to_string(),
             server_id: Some("final_server".to_string()),
             skip_penalty: false,
@@ -789,6 +799,8 @@ mod tests {
             .unwrap();
 
         let file1_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://a.example.com/file1".to_string(),
             server_id: Some("server_a".to_string()),
             skip_penalty: false,
@@ -797,6 +809,8 @@ mod tests {
             size: Some(100),
         };
         let file2_skip = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://b.example.com/file2".to_string(),
             server_id: Some("server_b".to_string()),
             skip_penalty: true,
@@ -843,6 +857,8 @@ mod tests {
 
     fn test_record(server_id: &str, skip_penalty: bool) -> CdnRecord {
         CdnRecord {
+            mode: None,
+            rsn: None,
             url: format!("https://{server_id}.example.com/file"),
             server_id: Some(server_id.to_string()),
             skip_penalty,
