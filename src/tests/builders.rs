@@ -212,6 +212,8 @@ impl CdnRecordBuilder {
 
     pub fn build(self) -> CdnRecord {
         CdnRecord {
+            mode: None,
+            rsn: None,
             url: self.url,
             server_id: self.server_id,
             skip_penalty: self.skip_penalty,

@@ -26,12 +26,15 @@ impl SessionService {
         match self.data_store.get_session(session_id).await? {
             Some(session) => {
                 if session.is_direct_expired(chrono::Utc::now().timestamp() as u64) {
-                    if let Err(e) = self.remove_session(session_id).await {
-                        tracing::warn!(
-                            "Failed to remove expired direct session {}: {}",
+                    // 过期淘汰统一收口：先落 session_timeout 再删除，历史记录不丢
+                    if let Err(e) =
+                        crate::modules::analytics::session_logger::expire_session_with_timeout_log(
+                            &self.data_store,
                             session_id,
-                            e
-                        );
+                        )
+                        .await
+                    {
+                        tracing::warn!("Failed to expire direct session {}: {}", session_id, e);
                     }
                     return Err(DfsError::SessionNotFound {
                         session_id: session_id.to_string(),
@@ -297,6 +300,8 @@ impl SessionService {
         // 7. 记录最终CDN结果
         if !flow_result.url.is_empty() {
             let cdn_record = CdnRecord {
+                mode: None,
+                rsn: None,
                 url: flow_result.url.clone(),
                 server_id: flow_result.selected_server_id.clone(),
                 skip_penalty: false, // 默认不跳过惩罚
@@ -344,6 +349,8 @@ impl SessionService {
 
         if !flow_result.url.is_empty() {
             let cdn_record = CdnRecord {
+                mode: None,
+                rsn: None,
                 url: flow_result.url.clone(),
                 server_id: flow_result.selected_server_id.clone(),
                 skip_penalty: false,
@@ -664,6 +671,8 @@ mod tests {
 
         // 添加CDN记录（一个会被惩罚，一个跳过惩罚）
         let penalty_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://penalty-server.com/file".to_string(),
             server_id: Some("penalty_server".to_string()),
             skip_penalty: false,
@@ -673,6 +682,8 @@ mod tests {
         };
 
         let skip_penalty_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://skip-server.com/file".to_string(),
             server_id: Some("skip_server".to_string()),
             skip_penalty: true, // 跳过惩罚
@@ -748,6 +759,8 @@ mod tests {
         let chunk_key = "0-1023";
 
         let cdn_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://final-server.com/file".to_string(),
             server_id: Some("final_server".to_string()),
             skip_penalty: false,
@@ -789,6 +802,8 @@ mod tests {
             .unwrap();
 
         let file1_record = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://a.example.com/file1".to_string(),
             server_id: Some("server_a".to_string()),
             skip_penalty: false,
@@ -797,6 +812,8 @@ mod tests {
             size: Some(100),
         };
         let file2_skip = CdnRecord {
+            mode: None,
+            rsn: None,
             url: "https://b.example.com/file2".to_string(),
             server_id: Some("server_b".to_string()),
             skip_penalty: true,
@@ -843,6 +860,8 @@ mod tests {
 
     fn test_record(server_id: &str, skip_penalty: bool) -> CdnRecord {
         CdnRecord {
+            mode: None,
+            rsn: None,
             url: format!("https://{server_id}.example.com/file"),
             server_id: Some(server_id.to_string()),
             skip_penalty,
@@ -915,5 +934,68 @@ mod tests {
         let penalties = schedule_penalties_from_records(&records, Some("400-500"));
         assert_eq!(penalties.banned, vec!["shared".to_string()]);
         assert_eq!(penalties.demoted, vec!["other".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn expired_direct_session_logs_timeout_before_eviction() {
+        use serde_json::json;
+
+        let data_store =
+            Arc::new(MockDataStore::new()) as crate::modules::storage::data_store::DataStore;
+        let service = SessionService::new(data_store.clone());
+
+        let suffix = format!("{}", std::process::id());
+        let sid = format!("expirelog-{suffix}");
+        let now = chrono::Utc::now().timestamp() as u64;
+        let session = Session {
+            resource_id: "test_resource".to_string(),
+            version: "1.0.0".to_string(),
+            chunks: vec![],
+            sub_path: None,
+            cdn_records: HashMap::new(),
+            extras: json!({"client_ip": "192.168.1.100", "user_agent": format!("ua-{suffix}")}),
+            created_at: now - 7200,
+            kind: crate::models::SessionKind::Direct,
+            expires_at: Some(now - 10),
+        };
+        service.store_session(&sid, &session).await.unwrap();
+
+        // 访问命中已过期会话：必须拒绝且先落盘 session_timeout 再淘汰
+        let result = service.get_validated_session(&sid).await;
+        assert!(
+            matches!(result, Err(DfsError::SessionNotFound { .. })),
+            "expired session must be rejected, got {result:?}"
+        );
+        assert!(
+            data_store.get_session(&sid).await.unwrap().is_none(),
+            "expired session must be evicted"
+        );
+
+        // 日志文件必须含一条该 sid 的 session_timeout 且带出 UA
+        let needle = "\"session_timeout\"";
+        let mut logged = false;
+        if let Ok(entries) = std::fs::read_dir("logs/sessions") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "zst") {
+                    continue;
+                }
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    for line in content.lines() {
+                        if line.contains(&sid) && line.contains(needle) {
+                            logged = true;
+                            assert!(
+                                line.contains(&format!("ua-{suffix}")),
+                                "timeout log must carry user_agent: {line}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            logged,
+            "session_timeout line for {sid} must appear in logs/sessions"
+        );
     }
 }
