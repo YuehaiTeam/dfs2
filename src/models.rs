@@ -10,6 +10,12 @@ pub struct CdnRecord {
     pub timestamp: u64,            // 调度时间戳
     pub weight: u32,               // 实际使用的权重
     pub size: Option<u64>,         // 实际下载的字节数
+    /// 下载模式标记（如 `cache` 表示缓存命中合并记录）；旧数据无此字段
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// 记录原因（如 `cache_hit`）；缺省时按 skip_penalty 推导 flow_selected/retry_fallback
+    #[serde(default)]
+    pub rsn: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -38,10 +44,19 @@ pub enum SessionKind {
 
 impl Session {
     pub const DIRECT_TTL_SECONDS: u64 = 300;
+    /// Chunk 会话业务超时（秒）。与 Direct 一样采用两阶段过期：
+    /// `expires_at` 判定业务超时，Redis 键 `EXPIRE` 额外宽限一个清理周期，
+    /// 保证清理任务在键被 Redis 回收前 100% 扫描到并落盘 `session_timeout`。
+    pub const CHUNK_TTL_SECONDS: u64 = 3600;
 
     pub fn make_direct(&mut self) {
         self.kind = SessionKind::Direct;
         self.expires_at = Some(chrono::Utc::now().timestamp() as u64 + Self::DIRECT_TTL_SECONDS);
+    }
+
+    /// 计算 Chunk 会话的到期时间戳；续期时按同一口径顺延
+    pub fn chunk_expires_at(now: u64) -> u64 {
+        now + Self::CHUNK_TTL_SECONDS
     }
 
     pub fn is_direct_expired(&self, now: u64) -> bool {
@@ -105,11 +120,34 @@ pub struct PluginMetadata {
     pub skip_penalty: Option<bool>,
 }
 
+/// 客户端上报的会话结束状态；缺省按 `completed` 处理以兼容老版本客户端
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEndStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl SessionEndStatus {
+    /// 对应的 session 日志 type
+    pub fn log_type(self) -> &'static str {
+        match self {
+            SessionEndStatus::Completed => "session_completed",
+            SessionEndStatus::Failed => "session_failed",
+            SessionEndStatus::Cancelled => "session_cancelled",
+        }
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 #[allow(dead_code)]
 pub struct DeleteSessionRequest {
     #[serde(default)]
     pub insights: Option<InsightData>,
+    /// 会话结束状态；未传时按 `completed` 处理（向后兼容老客户端）
+    #[serde(default)]
+    pub status: Option<SessionEndStatus>,
 }
 
 // Flow上下文结构体 (从domain/flow_context.rs合并)
@@ -240,4 +278,52 @@ pub struct FlowJsContext {
     pub context: FlowContext,
     pub options: FlowOptions,
     pub session: Option<Session>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_end_status_log_type_mapping() {
+        assert_eq!(SessionEndStatus::Completed.log_type(), "session_completed");
+        assert_eq!(SessionEndStatus::Failed.log_type(), "session_failed");
+        assert_eq!(SessionEndStatus::Cancelled.log_type(), "session_cancelled");
+    }
+
+    #[test]
+    fn delete_session_request_status_backward_compatible() {
+        // 老客户端不带 status 字段 -> None -> 上游按 completed 处理
+        let req: DeleteSessionRequest = serde_json::from_str("{}").unwrap();
+        assert!(req.status.is_none());
+
+        let req: DeleteSessionRequest = serde_json::from_str(r#"{"status":"failed"}"#).unwrap();
+        assert_eq!(req.status, Some(SessionEndStatus::Failed));
+
+        let req: DeleteSessionRequest = serde_json::from_str(r#"{"status":"cancelled"}"#).unwrap();
+        assert_eq!(req.status, Some(SessionEndStatus::Cancelled));
+
+        let req: DeleteSessionRequest = serde_json::from_str(r#"{"status":"completed"}"#).unwrap();
+        assert_eq!(req.status, Some(SessionEndStatus::Completed));
+    }
+
+    #[test]
+    fn legacy_session_without_new_fields_deserializes() {
+        // Redis 中已存在的旧格式会话：无 expires_at / kind，cdn record 无 mode/rsn
+        let legacy = r#"{
+            "resource_id": "res",
+            "version": "1.0",
+            "chunks": ["0-"],
+            "sub_path": null,
+            "cdn_records": {"0-": [{"url": "https://cdn/f", "server_id": "s1", "skip_penalty": false, "timestamp": 1, "weight": 10, "size": null}]},
+            "extras": {},
+            "created_at": 100
+        }"#;
+        let session: Session = serde_json::from_str(legacy).unwrap();
+        assert!(session.expires_at.is_none());
+        assert_eq!(session.kind, SessionKind::Chunk);
+        let rec = &session.cdn_records["0-"][0];
+        assert!(rec.mode.is_none());
+        assert!(rec.rsn.is_none());
+    }
 }

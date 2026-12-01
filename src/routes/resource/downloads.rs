@@ -308,7 +308,12 @@ pub async fn handle_download_request_unified(
             if stored_session.as_ref().is_some_and(|session| {
                 session.is_direct_expired(chrono::Utc::now().timestamp() as u64)
             }) {
-                ctx.session_service.remove_session(sid).await?;
+                // 过期淘汰统一收口：先落 session_timeout 再删除，历史记录不丢
+                crate::modules::analytics::session_logger::expire_session_with_timeout_log(
+                    &ctx.data_store,
+                    sid,
+                )
+                .await?;
                 stored_session = None;
             }
 
@@ -333,7 +338,10 @@ pub async fn handle_download_request_unified(
                         chunks: vec![range.clone().unwrap_or_else(|| "0-".to_string())],
                         sub_path: None,
                         cdn_records: std::collections::HashMap::new(),
-                        extras: serde_json::json!({"client_ip": client_ip.map(|ip| ip.to_string())}),
+                        extras: serde_json::json!({
+                            "client_ip": client_ip.map(|ip| ip.to_string()),
+                            "user_agent": user_agent.clone(),
+                        }),
                         created_at: chrono::Utc::now().timestamp() as u64,
                         kind: crate::models::SessionKind::Direct,
                         expires_at: None,
@@ -379,8 +387,31 @@ pub async fn handle_download_request_unified(
                 .get_full_cached_content(&resid, &version, &path)
                 .await
             {
-                // 缓存命中！所有下载策略都记日志，否则 enabled 资源的命中会完全没有痕迹
-                if let Some(ip) = client_ip {
+                // 缓存命中落盘口径：有 sid 并入 session 的 cdn_records（随 session 结束统一落 1 条），
+                // 无 sid 当场单条直落 cached_download。
+                if let Some(sid) = original_session_id.as_deref() {
+                    let chunk_key = crate::services::SessionService::scoped_download_key(
+                        sub_path.as_deref(),
+                        "0-",
+                    );
+                    let record = crate::models::CdnRecord {
+                        url: format!("cache://{resid}/{version}"),
+                        server_id: metadata.src.clone(),
+                        skip_penalty: false,
+                        timestamp: chrono::Utc::now().timestamp() as u64,
+                        weight: 0,
+                        size: Some(metadata.content_length),
+                        mode: Some("cache".to_string()),
+                        rsn: Some("cache_hit".to_string()),
+                    };
+                    if let Err(e) = ctx
+                        .data_store
+                        .update_cdn_record_v2(sid, &chunk_key, record)
+                        .await
+                    {
+                        error!("Failed to merge cache hit into session {}: {}", sid, e);
+                    }
+                } else if let Some(ip) = client_ip {
                     let session_logger =
                         crate::modules::analytics::SessionLogger::new(ctx.data_store.clone());
                     let log_result = session_logger
@@ -536,7 +567,27 @@ pub async fn handle_download_request_unified(
         ctx.metrics
             .record_scheduled_request(&resid, &source_server, false);
 
-        if let Some(ip) = client_ip {
+        if let Some(sid) = original_session_id.as_deref() {
+            let chunk_key =
+                crate::services::SessionService::scoped_download_key(sub_path.as_deref(), "0-");
+            let record = crate::models::CdnRecord {
+                url: format!("cache://{resid}/{version}"),
+                server_id: metadata.src.clone(),
+                skip_penalty: false,
+                timestamp: chrono::Utc::now().timestamp() as u64,
+                weight: 0,
+                size: Some(bytes),
+                mode: Some("cache".to_string()),
+                rsn: Some("cache_hit".to_string()),
+            };
+            if let Err(e) = ctx
+                .data_store
+                .update_cdn_record_v2(sid, &chunk_key, record)
+                .await
+            {
+                error!("Failed to merge cache fill into session {}: {}", sid, e);
+            }
+        } else if let Some(ip) = client_ip {
             let session_logger =
                 crate::modules::analytics::SessionLogger::new(ctx.data_store.clone());
             if let Err(e) = session_logger
@@ -710,8 +761,10 @@ pub async fn handle_download_request_unified(
         }
     );
 
-    // 如果是 Free 模式，记录直接下载日志
+    // 无 sid 的 Free 下载当场单条直落；有 sid 的调度已写入 session cdn_records，
+    // 随 session 结束/超时统一落盘，不再重复计数。
     if matches!(resource_config.download, DownloadPolicy::Free)
+        && original_session_id.is_none()
         && let Some(ip) = client_ip
     {
         let session_logger = crate::modules::analytics::SessionLogger::new(ctx.data_store.clone());
@@ -740,41 +793,6 @@ pub async fn handle_download_request_unified(
                 "direct download"
             };
             error!("Failed to log {}: {}", log_type, e);
-        }
-    }
-
-    // Direct session 保留到其短生命周期结束，以支持使用同一 sid 的节点回退。
-    if matches!(resource_config.download, DownloadPolicy::Enabled) && original_session_id.is_some()
-    {
-        // 在删除之前记录直接下载日志
-        if let Some(ip) = client_ip {
-            let session_logger =
-                crate::modules::analytics::SessionLogger::new(ctx.data_store.clone());
-            let server_id = flow_result
-                .selected_server_id
-                .as_deref()
-                .unwrap_or("unknown");
-            let server_weight = flow_result.selected_server_weight.unwrap_or(10);
-
-            let log_result = session_logger
-                .log_direct_download(
-                    &resid,
-                    &version, // 使用实际获取到的版本而不是resource_config.latest
-                    ip,
-                    user_agent.clone(),
-                    &cdn_url,
-                    server_id,
-                    server_weight,
-                )
-                .await;
-            if let Err(e) = log_result {
-                let log_type = if sub_path.is_some() {
-                    "direct download for prefix"
-                } else {
-                    "direct download"
-                };
-                error!("Failed to log {}: {}", log_type, e);
-            }
         }
     }
 
@@ -1414,6 +1432,8 @@ mod tests {
                 challenge: answer,
                 extras: serde_json::json!({}),
             },
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -1468,5 +1488,137 @@ mod tests {
             calculate_actual_bytes_from_range(Some("100-199"), 4096),
             100
         );
+    }
+    async fn seed_cache_for_test_resource(env: &TestEnvironment, content: &[u8]) {
+        let keys = env
+            .data_store
+            .generate_cache_keys("test_resource", "1.0.0", "/test/file.bin");
+        let metadata = crate::modules::storage::data_store::CacheMetadata {
+            cached_at: chrono::Utc::now().timestamp() as u64,
+            max_age: 300,
+            content_length: content.len() as u64,
+            content_type: None,
+            etag: "test-etag".to_string(),
+            src: Some("origin-server-1".to_string()),
+        };
+        env.data_store
+            .set_cache_entry(&keys.metadata_key, &keys.content_key, &metadata, content)
+            .await
+            .unwrap();
+    }
+
+    fn cache_test_config() -> crate::config::AppConfig {
+        let mut config = create_default_test_config();
+        config
+            .resources
+            .get_mut("test_resource")
+            .unwrap()
+            .cache_enabled = true;
+        config
+    }
+
+    #[tokio::test]
+    async fn test_cache_hit_with_sid_merges_into_session_records() {
+        let env = TestEnvironment::with_config(cache_test_config()).await;
+        let content = b"cached-file-bytes";
+        seed_cache_for_test_resource(&env, content).await;
+
+        // enabled 资源需要有效 session（chunks 含 0-）
+        let sid = "cache-merge-sid";
+        let now = chrono::Utc::now().timestamp() as u64;
+        let session = crate::models::Session {
+            resource_id: "test_resource".to_string(),
+            version: "1.0.0".to_string(),
+            chunks: vec!["0-".to_string()],
+            sub_path: None,
+            cdn_records: std::collections::HashMap::new(),
+            extras: serde_json::json!({}),
+            created_at: now,
+            kind: crate::models::SessionKind::Chunk,
+            expires_at: Some(crate::models::Session::chunk_expires_at(now)),
+        };
+        env.data_store.store_session(sid, &session).await.unwrap();
+
+        let response = handle_download_request_unified(
+            "test_resource".to_string(),
+            None,
+            Some(sid.to_string()),
+            None,
+            &env.app_context,
+            Some("127.0.0.1".parse().unwrap()),
+            Some("test-ua".to_string()),
+            None,
+        )
+        .await
+        .expect("cache hit download must succeed");
+
+        assert!(
+            matches!(response, DownloadResponse::Cached { .. }),
+            "expected cached response, got {response:?}"
+        );
+
+        // 缓存命中并入 session cdn_records，字段完整
+        let records = env.data_store.get_cdn_records(sid, "0-").await.unwrap();
+        assert_eq!(records.len(), 1, "exactly one merged cache record");
+        let rec = &records[0];
+        assert_eq!(rec.mode.as_deref(), Some("cache"));
+        assert_eq!(rec.rsn.as_deref(), Some("cache_hit"));
+        assert_eq!(rec.server_id.as_deref(), Some("origin-server-1"));
+        assert_eq!(rec.size, Some(content.len() as u64));
+    }
+
+    #[tokio::test]
+    async fn test_cache_hit_without_sid_writes_no_session_records() {
+        let mut config = cache_test_config();
+        // free 资源才能无 sid 下载
+        config
+            .resources
+            .get_mut("free_other")
+            .unwrap()
+            .cache_enabled = true;
+        let env = TestEnvironment::with_config(config).await;
+        let content = b"cached-free-bytes";
+        // free_other 文件路径与 test_resource 相同（/test/file.bin），键一致即可命中
+        let keys = env
+            .data_store
+            .generate_cache_keys("free_other", "1.0.0", "/test/file.bin");
+        let metadata = crate::modules::storage::data_store::CacheMetadata {
+            cached_at: chrono::Utc::now().timestamp() as u64,
+            max_age: 300,
+            content_length: content.len() as u64,
+            content_type: None,
+            etag: "test-etag".to_string(),
+            src: Some("origin-server-1".to_string()),
+        };
+        env.data_store
+            .set_cache_entry(&keys.metadata_key, &keys.content_key, &metadata, content)
+            .await
+            .unwrap();
+
+        let response = handle_download_request_unified(
+            "free_other".to_string(),
+            None,
+            None,
+            None,
+            &env.app_context,
+            Some("127.0.0.1".parse().unwrap()),
+            Some("test-ua".to_string()),
+            None,
+        )
+        .await
+        .expect("free cache hit download must succeed");
+
+        assert!(
+            matches!(response, DownloadResponse::Cached { .. }),
+            "expected cached response, got {response:?}"
+        );
+
+        // 无 sid：不得在任何 session 里产生记录（mock 中本就不存在该 sid 的 session）
+        let records = env
+            .data_store
+            .get_cdn_records("free_other", "0-")
+            .await
+            .unwrap();
+        assert!(records.is_empty());
     }
 }

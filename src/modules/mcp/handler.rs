@@ -2520,6 +2520,8 @@ resources:
                 "sid-stats",
                 "0-1",
                 crate::models::CdnRecord {
+                    mode: None,
+                    rsn: None,
                     url: "https://cdn.example/file?$=secret-sig".into(),
                     server_id: Some("test_server_1".into()),
                     skip_penalty: false,

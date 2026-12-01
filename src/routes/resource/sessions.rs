@@ -23,6 +23,8 @@ pub async fn handle_create_session_unified(
     sub_path: Option<String>, // 关键参数：None=普通资源, Some=前缀资源
     ctx: AppContext,
     mut req: CreateSessionRequest,
+    client_ip: Option<std::net::IpAddr>,
+    user_agent: Option<String>,
 ) -> crate::error::DfsResult<crate::responses::ApiResponse> {
     // 读锁访问配置
     let config_guard = ctx.get_config();
@@ -79,7 +81,12 @@ pub async fn handle_create_session_unified(
     let now = chrono::Utc::now().timestamp() as u64;
     let existing = match ctx.data_store.get_session(&req.sid).await? {
         Some(session) if session.is_direct_expired(now) => {
-            let _ = ctx.session_service.remove_session(&req.sid).await;
+            // 过期淘汰统一收口：先落 session_timeout 再删除，历史记录不丢
+            let _ = crate::modules::analytics::session_logger::expire_session_with_timeout_log(
+                &ctx.data_store,
+                &req.sid,
+            )
+            .await;
             None
         }
         other => other,
@@ -103,19 +110,34 @@ pub async fn handle_create_session_unified(
             .unwrap_or_default(),
     };
 
+    // 服务端提取的 client_ip / user_agent 优先可信，覆盖客户端自报的同名 extras 字段，
+    // 其余业务 extras 字段原样保留。session_timeout 落盘依赖这两个字段还原来源。
+    let mut extras = req.extras.clone();
+    if !extras.is_object() {
+        extras = serde_json::json!({});
+    }
+    if let Some(obj) = extras.as_object_mut() {
+        if let Some(ip) = client_ip {
+            obj.insert("client_ip".to_string(), serde_json::json!(ip.to_string()));
+        }
+        if let Some(ua) = user_agent.clone() {
+            obj.insert("user_agent".to_string(), serde_json::json!(ua));
+        }
+    }
+
     let session = Session {
         resource_id: resid.clone(),
         version: version.clone(),
         chunks: req.chunks.clone(),
         sub_path: sub_path.clone(),
         cdn_records,
-        extras: req.extras.clone(),
+        extras,
         created_at: existing
             .as_ref()
             .map(|session| session.created_at)
             .unwrap_or(now),
         kind: crate::models::SessionKind::Chunk,
-        expires_at: None,
+        expires_at: Some(crate::models::Session::chunk_expires_at(now)),
     };
 
     ctx.session_service
@@ -158,9 +180,17 @@ pub async fn handle_create_session_unified(
 pub async fn create_session(
     Path(resid): Path<String>,
     Extension(ctx): Extension<AppContext>,
+    Extension(real_connect_info): Extension<RealConnectInfo>,
+    headers: HeaderMap,
     Json(req): Json<CreateSessionRequest>,
 ) -> impl IntoResponse {
-    handle_create_session_unified(resid, None, ctx, req).await
+    let client_ip = crate::modules::external::geolocation::extract_client_ip(&headers)
+        .or_else(|| Some(real_connect_info.remote_addr.ip()));
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    handle_create_session_unified(resid, None, ctx, req, client_ip, user_agent).await
 }
 
 #[utoipa::path(
@@ -185,9 +215,17 @@ pub async fn create_session(
 pub async fn create_prefix_session(
     Path((resid, sub_path)): Path<(String, String)>,
     Extension(ctx): Extension<AppContext>,
+    Extension(real_connect_info): Extension<RealConnectInfo>,
+    headers: HeaderMap,
     Json(req): Json<CreateSessionRequest>,
 ) -> impl IntoResponse {
-    handle_create_session_unified(resid, Some(sub_path), ctx, req).await
+    let client_ip = crate::modules::external::geolocation::extract_client_ip(&headers)
+        .or_else(|| Some(real_connect_info.remote_addr.ip()));
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    handle_create_session_unified(resid, Some(sub_path), ctx, req, client_ip, user_agent).await
 }
 
 #[utoipa::path(
@@ -233,8 +271,21 @@ pub async fn delete_session(
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
 
+                // 未传 status 的老客户端按 completed 处理（向后兼容）
+                let end_status = req_body
+                    .as_ref()
+                    .and_then(|Json(req)| req.status)
+                    .unwrap_or(crate::models::SessionEndStatus::Completed);
+
                 if let Err(e) = session_logger
-                    .log_session_completed(&sessionid, &resid, ip, user_agent, insights.cloned())
+                    .log_session_end(
+                        end_status.log_type(),
+                        &sessionid,
+                        &resid,
+                        ip,
+                        user_agent,
+                        insights.cloned(),
+                    )
                     .await
                 {
                     error!("Failed to log session completion: {}", e);
@@ -285,6 +336,8 @@ mod tests {
             None, // 普通资源
             env.app_context.clone(),
             request,
+            None,
+            None,
         )
         .await;
 
@@ -346,6 +399,8 @@ mod tests {
             None,
             env.app_context.clone(),
             request,
+            None,
+            None,
         )
         .await;
 
@@ -414,6 +469,8 @@ mod tests {
             Some("textures/player.png".to_string()), // 前缀资源
             env.app_context.clone(),
             request,
+            None,
+            None,
         )
         .await;
 
@@ -472,6 +529,8 @@ mod tests {
                 challenge: solve_stored_md5_challenge(&env, session_id).await,
                 extras: serde_json::json!({}),
             },
+            None,
+            None,
         )
         .await;
         assert!(first.is_ok());
@@ -482,6 +541,8 @@ mod tests {
                 session_id,
                 "0-",
                 crate::models::CdnRecord {
+                    mode: None,
+                    rsn: None,
                     url: "https://test1.example.com/a".to_string(),
                     server_id: Some("test_server_1".to_string()),
                     skip_penalty: false,
@@ -504,6 +565,8 @@ mod tests {
                 challenge: "".to_string(),
                 extras: serde_json::json!({}),
             },
+            None,
+            None,
         )
         .await;
         let rechallenge = axum::response::IntoResponse::into_response(rechallenge);
@@ -523,6 +586,8 @@ mod tests {
                 challenge: solve_stored_md5_challenge(&env, session_id).await,
                 extras: serde_json::json!({}),
             },
+            None,
+            None,
         )
         .await;
         assert!(second.is_ok());
@@ -551,4 +616,84 @@ mod tests {
     // 测试已删除: test_session_creation_with_extras - 非核心功能
 
     // 测试已删除: test_session_creation_automatic_sid_generation - 实现细节
+    #[tokio::test]
+    async fn test_chunk_session_stores_client_ip_user_agent_and_expiry() {
+        let env = TestEnvironment::new().await;
+        let session_id = "test_chunk_ip_ua";
+
+        let challenge_response = env
+            .services
+            .challenge_service
+            .generate_and_store_challenge(session_id, "test_resource", None)
+            .await
+            .unwrap();
+        let _ = challenge_response;
+        let stored = env
+            .data_store
+            .get_challenge(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let challenge_json: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        let original_data = hex::decode(challenge_json["original_data"].as_str().unwrap()).unwrap();
+        let answer = format!("{:x}", md5::compute(&original_data));
+
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let request = CreateSessionRequest {
+            version: "1.0.0".to_string(),
+            chunks: vec!["0-".to_string()],
+            sid: session_id.to_string(),
+            challenge: answer,
+            // 客户端自报字段：业务字段保留，同名 client_ip/user_agent 被服务端值覆盖
+            extras: serde_json::json!({
+                "custom_key": "keep-me",
+                "client_ip": "1.1.1.1",
+                "user_agent": "fake-client-ua"
+            }),
+        };
+
+        let response = handle_create_session_unified(
+            "test_resource".to_string(),
+            None,
+            env.app_context.clone(),
+            request,
+            Some(ip),
+            Some("real-server-ua/1.0".to_string()),
+        )
+        .await;
+        assert!(response.is_ok(), "session creation failed: {response:?}");
+
+        let session = env
+            .data_store
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .expect("session must exist");
+
+        // 服务端提取值优先可信
+        assert_eq!(
+            session.extras.get("client_ip").and_then(|v| v.as_str()),
+            Some("203.0.113.7")
+        );
+        assert_eq!(
+            session.extras.get("user_agent").and_then(|v| v.as_str()),
+            Some("real-server-ua/1.0")
+        );
+        // 业务 extras 不被覆盖
+        assert_eq!(
+            session.extras.get("custom_key").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
+
+        // Chunk 会话两阶段过期：expires_at = created + CHUNK_TTL_SECONDS
+        let expires_at = session
+            .expires_at
+            .expect("chunk session must carry expires_at");
+        let now = chrono::Utc::now().timestamp() as u64;
+        assert!(
+            expires_at > now + crate::models::Session::CHUNK_TTL_SECONDS - 60
+                && expires_at <= now + crate::models::Session::CHUNK_TTL_SECONDS + 5,
+            "expires_at {expires_at} not within now+3600 window (now {now})"
+        );
+    }
 }

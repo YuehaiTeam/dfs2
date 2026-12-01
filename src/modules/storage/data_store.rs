@@ -101,11 +101,11 @@ pub trait DataStoreBackend: Send + Sync {
         info: &HealthInfo,
     ) -> Result<(), String>;
 
-    // 新增：会话清理支持
+    // 新增：会话清理支持（返回 session_id、resource_id、client_ip 与会话保存的 user_agent）
     async fn scan_expired_sessions(
         &self,
         timeout_seconds: u64,
-    ) -> Result<Vec<(String, String, std::net::IpAddr)>, String>;
+    ) -> Result<Vec<(String, String, std::net::IpAddr, Option<String>)>, String>;
 
     // 新增：分离式内容缓存接口
     async fn get_cache_metadata(&self, key: &str) -> Result<Option<CacheMetadata>, String>;
@@ -244,9 +244,9 @@ pub struct MultiBandwidthUpdateBatch {
 
 // 文件数据存储实现 - 每个key对应一个文件
 pub struct FileDataStore {
-    base_path: PathBuf,
+    pub(crate) base_path: PathBuf,
     /// 串行化 `take_string` / `incr_fixed_window` 的读改写。
-    rmw_lock: tokio::sync::Mutex<()>,
+    pub(crate) rmw_lock: tokio::sync::Mutex<()>,
 }
 
 // 存储过期时间的包装结构
@@ -336,6 +336,73 @@ impl FileDataStore {
     /// 将key转换为安全的文件名（用于二进制文件）
     fn safe_filename(&self, key: &str) -> String {
         Self::sanitize_filename(key)
+    }
+
+    /// 从 `session:{sid}` 的 sanitize 结果还原原始 sid。
+    /// 逐字符扫描、优先匹配长 token；sid 本身含 `_COLON_` 等字面值时
+    /// 理论上存在歧义，但实际 sid 为生成的小写随机串，不会命中。
+    fn desanitize_session_file_name(sanitized: &str) -> String {
+        const TOKENS: [(&str, char); 9] = [
+            ("_COLON_", ':'),
+            ("_QUEST_", '?'),
+            ("_STAR_", '*'),
+            ("_LT_", '<'),
+            ("_GT_", '>'),
+            ("_QUOTE_", '"'),
+            ("_PIPE_", '|'),
+            ("_BSLASH_", '\\'),
+            ("_SLASH_", '/'),
+        ];
+        let mut out = String::new();
+        let mut rest = sanitized
+            .strip_prefix("session_COLON_")
+            .unwrap_or(sanitized);
+        while !rest.is_empty() {
+            if let Some(stripped) = rest.strip_prefix("_SPACE_") {
+                out.push(' ');
+                rest = stripped;
+                continue;
+            }
+            if let Some(idx) = rest.find('_') {
+                // 先输出 `_` 之前的原样字符
+                if idx > 0 {
+                    let (head, tail) = rest.split_at(idx);
+                    out.push_str(head);
+                    rest = tail;
+                    continue;
+                }
+            }
+            let mut matched = false;
+            for (token, ch) in TOKENS {
+                if let Some(stripped) = rest.strip_prefix(token) {
+                    out.push(ch);
+                    rest = stripped;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                // `_Uxxxx_` 控制字符转义（共 7 字节，索引 0..=6）或普通下划线。
+                // 切片前必须确认 4 位全是 ASCII 十六进制——否则 sid 含非 ASCII
+                // 字符时 `&rest[2..6]` 可能切在 UTF-8 字符中间直接 panic，
+                // 后台清理任务会因此永久中止。
+                if rest.len() >= 7
+                    && rest.starts_with("_U")
+                    && rest.as_bytes().get(6) == Some(&b'_')
+                    && rest.as_bytes()[2..6].iter().all(|b| b.is_ascii_hexdigit())
+                    && let Ok(code) = u32::from_str_radix(&rest[2..6], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                    rest = &rest[7..];
+                    continue;
+                }
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
     }
 
     /// 将key转换为文件路径
@@ -432,8 +499,16 @@ impl DataStoreBackend for FileDataStore {
         Ok(Some(new_count))
     }
 
-    async fn refresh_session(&self, _sid: &str) -> Result<(), String> {
-        // 对于文件存储，不需要刷新过期时间
+    async fn refresh_session(&self, sid: &str) -> Result<(), String> {
+        // Chunk 会话续期同步顺延 expires_at（与 Redis 后端同口径）；
+        // Direct 会话固定到期不顺延。
+        if let Some(mut session) = self.get_session(sid).await?
+            && session.kind == crate::models::SessionKind::Chunk
+        {
+            let now = chrono::Utc::now().timestamp() as u64;
+            session.expires_at = Some(crate::models::Session::chunk_expires_at(now));
+            self.store_session(sid, &session).await?;
+        }
         Ok(())
     }
 
@@ -874,7 +949,7 @@ impl DataStoreBackend for FileDataStore {
     async fn scan_expired_sessions(
         &self,
         timeout_seconds: u64,
-    ) -> Result<Vec<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Vec<(String, String, std::net::IpAddr, Option<String>)>, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut expired_sessions = Vec::new();
@@ -883,8 +958,8 @@ impl DataStoreBackend for FileDataStore {
             .unwrap()
             .as_secs();
 
-        // 读取会话目录
-        let session_dir = self.base_path.join("session");
+        // 会话文件与 store_session 同布局：数据根目录下 `session_COLON_{sanitized_sid}.json`
+        let session_dir = self.base_path.clone();
         if !session_dir.exists() {
             return Ok(expired_sessions);
         }
@@ -900,15 +975,16 @@ impl DataStoreBackend for FileDataStore {
                 continue;
             }
 
-            // 获取文件名作为会话 ID
+            // 从文件名还原会话 ID：`session:{sid}` 经 sanitize_filename 后以
+            // `session_COLON_` 开头；反向替换已知转义 token 还原原始 sid。
             let file_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(name) if name.ends_with(".json") => {
-                    &name[..name.len() - 5] // 移除 .json 后缀
+                Some(name) if name.ends_with(".json") && name.starts_with("session_COLON_") => {
+                    Self::desanitize_session_file_name(&name[..name.len() - 5])
                 }
                 _ => continue,
             };
 
-            let is_expired = if let Ok(Some(session)) = self.get_session(file_name).await {
+            let is_expired = if let Ok(Some(session)) = self.get_session(&file_name).await {
                 if let Some(expires_at) = session.expires_at {
                     now >= expires_at
                 } else if let Ok(metadata) = fs::metadata(&path).await {
@@ -927,7 +1003,7 @@ impl DataStoreBackend for FileDataStore {
             };
 
             if is_expired
-                && let Ok(Some(session_info)) = self.get_file_session_info(file_name).await
+                && let Ok(Some(session_info)) = self.get_file_session_info(&file_name).await
             {
                 expired_sessions.push(session_info);
             }
@@ -987,7 +1063,7 @@ impl FileDataStore {
     async fn get_file_session_info(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, String, std::net::IpAddr)>, String> {
+    ) -> Result<Option<(String, String, std::net::IpAddr, Option<String>)>, String> {
         // 读取会话文件
         if let Ok(Some(session)) = self.get_session(session_id).await {
             // 从 extras 中提取 client_ip
@@ -995,10 +1071,16 @@ impl FileDataStore {
                 && let Some(client_ip_str) = client_ip_value.as_str()
                 && let Ok(client_ip) = client_ip_str.parse::<std::net::IpAddr>()
             {
+                let user_agent = session
+                    .extras
+                    .get("user_agent")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 return Ok(Some((
                     session_id.to_string(),
                     session.resource_id,
                     client_ip,
+                    user_agent,
                 )));
             }
         }
@@ -1031,5 +1113,125 @@ pub async fn create_data_store() -> Result<DataStore, String> {
             let file_store = FileDataStore::new().await?;
             Ok(Arc::new(file_store))
         }
+    }
+}
+
+#[cfg(test)]
+mod file_store_scan_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_store(tag: &str) -> FileDataStore {
+        let dir =
+            std::env::temp_dir().join(format!("dfs2-scan-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        FileDataStore {
+            base_path: dir,
+            rmw_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn expired_chunk_session(suffix: &str) -> Session {
+        let now = chrono::Utc::now().timestamp() as u64;
+        Session {
+            resource_id: "test_resource".into(),
+            version: "1.0.0".into(),
+            chunks: vec!["0-".into()],
+            sub_path: None,
+            cdn_records: Default::default(),
+            extras: json!({"client_ip": "10.9.8.7", "user_agent": format!("scan-test-ua-{suffix}")}),
+            created_at: now - 7200,
+            kind: crate::models::SessionKind::Chunk,
+            expires_at: Some(now - 100),
+        }
+    }
+
+    #[tokio::test]
+    async fn file_store_scan_finds_expired_session_and_cleanup_removes_file() {
+        let suffix = format!("{}", std::process::id());
+        let sid = format!("fscan-sid-{suffix}");
+        let store = temp_store(&suffix);
+
+        // 与 store_session 完全一致的布局写入（根目录 sanitize 文件）
+        store
+            .store_session(&sid, &expired_chunk_session(&suffix))
+            .await
+            .unwrap();
+        let written = store.key_to_file_path(&format!("session:{sid}"));
+        assert!(written.exists(), "session file must exist at store layout");
+
+        // 扫描必须命中并精确还原 sid（含 `_` 字符，验证 desanitize 不破坏原样字符）
+        let found = store.scan_expired_sessions(3600).await.unwrap();
+        let entry = found
+            .iter()
+            .find(|(found_sid, _, _, _)| found_sid == &sid)
+            .unwrap_or_else(|| panic!("scan must find expired session {sid}, got {found:?}"));
+        assert_eq!(entry.1, "test_resource");
+        assert_eq!(entry.2.to_string(), "10.9.8.7");
+        assert_eq!(
+            entry.3.as_deref(),
+            Some(format!("scan-test-ua-{suffix}").as_str())
+        );
+
+        // 收口淘汰：落盘后删除，会话文件消失
+        let ds: DataStore = std::sync::Arc::new(store);
+        crate::modules::analytics::session_logger::expire_session_with_timeout_log(&ds, &sid)
+            .await
+            .unwrap();
+        assert!(
+            ds.get_session(&sid).await.unwrap().is_none(),
+            "expired session file must be removed"
+        );
+    }
+
+    #[test]
+    fn desanitize_roundtrip_plain_and_special_sids() {
+        // 普通 sid（含下划线）必须原样还原
+        let plain = "abc_DEF-123";
+        let sanitized = FileDataStore::sanitize_filename(&format!("session:{plain}"));
+        assert_eq!(
+            FileDataStore::desanitize_session_file_name(&sanitized),
+            plain
+        );
+        // 含空格/冒号等特殊字符的 sid 经 sanitize 后也应还原
+        let special = "a b:c";
+        let sanitized2 = FileDataStore::sanitize_filename(&format!("session:{special}"));
+        assert_eq!(
+            FileDataStore::desanitize_session_file_name(&sanitized2),
+            special
+        );
+    }
+
+    #[test]
+    fn desanitize_control_char_roundtrip() {
+        // `_Uxxxx_` 转义的控制字符必须精确往返（覆盖索引边界）
+        let with_ctrl = "ab\u{1}cd";
+        let sanitized = FileDataStore::sanitize_filename(&format!("session:{with_ctrl}"));
+        assert!(
+            sanitized.contains("_U0001_"),
+            "sanitize must emit _U0001_: {sanitized}"
+        );
+        assert_eq!(
+            FileDataStore::desanitize_session_file_name(&sanitized),
+            with_ctrl
+        );
+    }
+
+    #[test]
+    fn desanitize_non_ascii_and_fake_escape_never_panics() {
+        // 客户端可控 sid 含非 ASCII 或伪造 `_U` 前缀时不得 panic（曾致清理任务永久中止）
+        for evil in ["_U测试", "_Uzzzz", "_U00", "_U", "_U0041", "_U测A1_x"] {
+            let sanitized = FileDataStore::sanitize_filename(&format!("session:{evil}"));
+            // 不应 panic；还原结果只要求不崩溃且不含控制字符误解码
+            let _ = FileDataStore::desanitize_session_file_name(&sanitized);
+        }
+        // 直接喂入含非 ASCII 的伪造转义序列（绕过 sanitize 的对抗输入）
+        let direct = "session_COLON__U测\u{1f600}xx";
+        let out = FileDataStore::desanitize_session_file_name(direct);
+        assert!(!out.is_empty());
+        // `_U0041_` 是合法 hex 必须正常解码为 'A'
+        let legit = FileDataStore::desanitize_session_file_name("session_COLON_x_U0041_y");
+        assert_eq!(legit, "xAy");
     }
 }

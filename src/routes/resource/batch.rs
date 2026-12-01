@@ -365,6 +365,8 @@ async fn process_chunk_with_preloaded_data(
 
     // 准备CDN记录
     let cdn_record = crate::models::CdnRecord {
+        mode: None,
+        rsn: None,
         url: flow_result.url.clone(),
         server_id: flow_result.selected_server_id.clone(),
         skip_penalty: false,
