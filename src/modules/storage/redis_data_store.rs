@@ -214,6 +214,47 @@ impl DataStoreBackend for RedisDataStore {
         Ok(())
     }
 
+    async fn update_session_extras(
+        &self,
+        sid: &str,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, String> {
+        let mut conn = self
+            .client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|e| e.to_string())?;
+        let session_key = self.redis_key("session", sid);
+
+        // 只读写 extras 字段：整写 session 会用过期副本覆盖并发追加的
+        // cdn_records，且 store_session 会把下载计数重置为 0。
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(&session_key)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Ok(false);
+        }
+
+        let raw: Option<String> = conn
+            .hget(&session_key, "extras")
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut extras: serde_json::Map<String, serde_json::Value> = raw
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        for (key, value) in patch {
+            extras.insert(key.clone(), value.clone());
+        }
+        let merged = serde_json::to_string(&extras).map_err(|e| e.to_string())?;
+        let _: () = conn
+            .hset(&session_key, "extras", merged)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     async fn increment_download_count(
         &self,
         sid: &str,

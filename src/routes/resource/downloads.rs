@@ -300,8 +300,16 @@ pub async fn handle_download_request_unified(
                 dirty = true;
             }
             if dirty {
-                ctx.session_service
-                    .store_session(session_id, &session)
+                // 部分更新：整写 session 会用内存中的过期副本覆盖并发追加的
+                // cdn_records，且 Redis store_session 会把下载计数重置为 0。
+                let mut patch = serde_json::Map::new();
+                for key in ["client_ip", "user_agent"] {
+                    if let Some(value) = session.extras.get(key) {
+                        patch.insert(key.to_string(), value.clone());
+                    }
+                }
+                ctx.data_store
+                    .update_session_extras(session_id, &patch)
                     .await?;
             }
 
