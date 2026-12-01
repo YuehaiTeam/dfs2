@@ -274,6 +274,37 @@ pub async fn handle_download_request_unified(
                 }
             }
 
+            // 兼容热切前遗留的旧会话：缺失 client_ip/user_agent 时用本次请求值
+            // 补齐并持久化，否则过期清理因缺 client_ip 静默跳过、日志丢失。
+            // 仅修补 extras 两个字段，kind/expires_at/cdn_records 原样保留。
+            let mut session = session;
+            let mut dirty = false;
+            let has_valid_ip = session
+                .extras
+                .get("client_ip")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .is_some();
+            if !has_valid_ip && let Some(ip) = client_ip {
+                session.extras["client_ip"] = serde_json::json!(ip.to_string());
+                dirty = true;
+            }
+            if session
+                .extras
+                .get("user_agent")
+                .and_then(|v| v.as_str())
+                .is_none()
+                && let Some(ref ua) = user_agent
+            {
+                session.extras["user_agent"] = serde_json::json!(ua);
+                dirty = true;
+            }
+            if dirty {
+                ctx.session_service
+                    .store_session(session_id, &session)
+                    .await?;
+            }
+
             // 返回 session 的 extras 和 session 对象
             (session.extras.clone(), Some(session))
         }
@@ -984,7 +1015,13 @@ pub async fn download_json(
             let sid = params.get("sid").map(|s| s.as_str()).unwrap_or("");
 
             if sid.is_empty() {
-                // 首次请求，使用ChallengeService生成legacy challenge并创建session
+                // 首次请求，使用ChallengeService生成legacy challenge并创建session。
+                // legacy 会话不发 DELETE、只能靠超时清理落盘，extras 必须带
+                // client_ip/user_agent，否则清理扫描静默跳过、日志整段丢失。
+                let user_agent = headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
                 let (validated_resid, effective_version) = ctx
                     .resource_service
                     .validate_resource_and_version(&resid, "", None)
@@ -996,6 +1033,8 @@ pub async fn download_json(
                         &effective_version,
                         None,
                         range.as_deref(),
+                        client_ip,
+                        user_agent,
                     )
                     .await
                 {
@@ -1184,7 +1223,13 @@ pub async fn download_prefix_json(
             let sid = params.get("sid").map(|s| s.as_str()).unwrap_or("");
 
             if sid.is_empty() {
-                // 首次请求，使用ChallengeService生成legacy challenge并创建session
+                // 首次请求，使用ChallengeService生成legacy challenge并创建session。
+                // legacy 会话不发 DELETE、只能靠超时清理落盘，extras 必须带
+                // client_ip/user_agent，否则清理扫描静默跳过、日志整段丢失。
+                let user_agent = headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
                 let (validated_resid, effective_version) = ctx
                     .resource_service
                     .validate_resource_and_version(&resid, "", Some(&sub_path))
@@ -1196,6 +1241,8 @@ pub async fn download_prefix_json(
                         &effective_version,
                         Some(&sub_path),
                         range.as_deref(),
+                        client_ip,
+                        user_agent,
                     )
                     .await
                 {
@@ -1296,6 +1343,117 @@ mod tests {
         let headers = cached_response_headers(&cache_metadata(None), CacheStatus::Hit);
         assert_eq!(headers.get("x-dfs-cache-status").unwrap(), "hit");
         assert!(headers.get("x-dfs-cache-from").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_download_backfills_missing_client_ip_and_ua() {
+        let env = TestEnvironment::new().await;
+        let sid = "legacy-leftover-sid".to_string();
+        let now = chrono::Utc::now().timestamp() as u64;
+
+        // 模拟热切前遗留的旧会话：无 client_ip / user_agent
+        let session = crate::models::Session {
+            resource_id: "test_resource".to_string(),
+            version: "1.0.0".to_string(),
+            chunks: vec!["0-".to_string()],
+            sub_path: None,
+            cdn_records: Default::default(),
+            extras: serde_json::json!({}),
+            created_at: now,
+            kind: crate::models::SessionKind::Chunk,
+            expires_at: Some(crate::models::Session::chunk_expires_at(now)),
+        };
+        env.app_context
+            .data_store
+            .store_session(&sid, &session)
+            .await
+            .unwrap();
+
+        let result = handle_download_request_unified(
+            "test_resource".to_string(),
+            None,
+            Some(sid.clone()),
+            None,
+            &env.app_context,
+            Some("192.0.2.55".parse().unwrap()),
+            Some("backfill-test-ua/2.0".to_string()),
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "download should proceed: {result:?}");
+
+        // 会话被补齐并持久化，过期清理不再静默跳过
+        let stored = env
+            .app_context
+            .data_store
+            .get_session(&sid)
+            .await
+            .unwrap()
+            .expect("session must persist");
+        assert_eq!(
+            stored.extras.get("client_ip").and_then(|v| v.as_str()),
+            Some("192.0.2.55")
+        );
+        assert_eq!(
+            stored.extras.get("user_agent").and_then(|v| v.as_str()),
+            Some("backfill-test-ua/2.0")
+        );
+        // 会话仍然存活且过期时间保留（kind/expires_at 由既有调度流程管理）
+        assert!(stored.expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_download_does_not_overwrite_existing_client_ip() {
+        let env = TestEnvironment::new().await;
+        let sid = "ip-present-sid".to_string();
+        let now = chrono::Utc::now().timestamp() as u64;
+
+        let session = crate::models::Session {
+            resource_id: "test_resource".to_string(),
+            version: "1.0.0".to_string(),
+            chunks: vec!["0-".to_string()],
+            sub_path: None,
+            cdn_records: Default::default(),
+            extras: serde_json::json!({"client_ip": "10.0.0.1", "user_agent": "original-ua"}),
+            created_at: now,
+            kind: crate::models::SessionKind::Chunk,
+            expires_at: Some(crate::models::Session::chunk_expires_at(now)),
+        };
+        env.app_context
+            .data_store
+            .store_session(&sid, &session)
+            .await
+            .unwrap();
+
+        let result = handle_download_request_unified(
+            "test_resource".to_string(),
+            None,
+            Some(sid.clone()),
+            None,
+            &env.app_context,
+            Some("192.0.2.55".parse().unwrap()),
+            Some("new-ua".to_string()),
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "download should proceed: {result:?}");
+
+        // 服务端已记录的值优先可信，不被请求值覆盖
+        let stored = env
+            .app_context
+            .data_store
+            .get_session(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.extras.get("client_ip").and_then(|v| v.as_str()),
+            Some("10.0.0.1")
+        );
+        assert_eq!(
+            stored.extras.get("user_agent").and_then(|v| v.as_str()),
+            Some("original-ua")
+        );
     }
 
     #[tokio::test]
