@@ -53,6 +53,14 @@ pub trait DataStoreBackend: Send + Sync {
     async fn increment_download_count(&self, sid: &str, chunk: &str)
     -> Result<Option<u32>, String>;
     async fn refresh_session(&self, sid: &str) -> Result<(), String>;
+    /// 仅合并写入 extras 的指定键，不触碰 cdn_records/下载计数/TTL——
+    /// 供存量会话元数据补齐使用，避免整写 session 覆盖并发下载记录。
+    /// 返回 false 表示会话不存在。
+    async fn update_session_extras(
+        &self,
+        sid: &str,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, String>;
     async fn get_download_counts(&self, sid: &str) -> Result<HashMap<String, u32>, String>;
     async fn update_cdn_record_v2(
         &self,
@@ -510,6 +518,28 @@ impl DataStoreBackend for FileDataStore {
             self.store_session(sid, &session).await?;
         }
         Ok(())
+    }
+
+    async fn update_session_extras(
+        &self,
+        sid: &str,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, String> {
+        // 文件后端无字段级写入，重新读取后合并仅 extras 再整写；
+        // 文件后端仅用于开发/单节点，竞态窗口可接受。
+        let Some(mut session) = self.get_session(sid).await? else {
+            return Ok(false);
+        };
+        if !session.extras.is_object() {
+            session.extras = serde_json::json!({});
+        }
+        if let Some(extras) = session.extras.as_object_mut() {
+            for (key, value) in patch {
+                extras.insert(key.clone(), value.clone());
+            }
+        }
+        self.store_session(sid, &session).await?;
+        Ok(true)
     }
 
     async fn get_download_counts(&self, sid: &str) -> Result<HashMap<String, u32>, String> {

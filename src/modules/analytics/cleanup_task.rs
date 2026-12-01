@@ -236,6 +236,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_logs_timeout_with_ua_for_legacy_shaped_session() {
+        let store = temp_store("legacy");
+        let suffix = format!("{}", std::process::id());
+        let sid = format!("legacy-cleanup-{suffix}");
+        let now = chrono::Utc::now().timestamp() as u64;
+        // legacy Direct 会话形态：kind Direct、expires_at 已过、extras 带 ip/ua
+        let session = crate::models::Session {
+            resource_id: "test_resource".into(),
+            version: "1.0.0".into(),
+            chunks: vec!["0-".into()],
+            sub_path: None,
+            cdn_records: Default::default(),
+            extras: serde_json::json!({
+                "client_ip": "198.51.100.9",
+                "user_agent": format!("legacy-ua-{suffix}")
+            }),
+            created_at: now - 7200,
+            kind: crate::models::SessionKind::Direct,
+            expires_at: Some(now - 50),
+        };
+        store.store_session(&sid, &session).await.unwrap();
+
+        let task = SessionCleanupTask::new(store.clone());
+        task.run_cleanup().await.unwrap();
+
+        assert!(
+            store.get_session(&sid).await.unwrap().is_none(),
+            "expired legacy session must be removed"
+        );
+
+        // 日志必须落一条 session_timeout 且带出 UA
+        let mut logged = false;
+        if let Ok(entries) = std::fs::read_dir("logs/sessions") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "zst") {
+                    continue;
+                }
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    for line in content.lines() {
+                        if line.contains(&sid) && line.contains("session_timeout") {
+                            logged = true;
+                            assert!(
+                                line.contains(&format!("legacy-ua-{suffix}")),
+                                "timeout log must carry user_agent: {line}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            logged,
+            "session_timeout for legacy session {sid} must be logged"
+        );
+    }
+
+    #[tokio::test]
     async fn cleanup_skips_session_refreshed_after_scan() {
         let store = temp_store("race");
         let sid = format!("cleanup-race-{}", std::process::id());

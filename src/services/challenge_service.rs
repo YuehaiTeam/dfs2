@@ -387,6 +387,8 @@ impl ChallengeService {
         version: &str,
         sub_path: Option<&str>,
         range: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+        user_agent: Option<String>,
     ) -> DfsResult<Challenge> {
         use crate::models::Session;
         use std::collections::HashMap;
@@ -408,14 +410,24 @@ impl ChallengeService {
             vec!["0-".to_string()]
         };
 
-        // 直接用响应值作为 session ID 创建 session
+        // 直接用响应值作为 session ID 创建 session。
+        // legacy 客户端不发 DELETE，只能靠后台清理落盘 session_timeout，
+        // 因此 client_ip/user_agent 必须与正式会话同口径写入 extras，
+        // 否则扫描时因缺 client_ip 静默跳过、下载日志整段丢失。
+        let mut extras = serde_json::Map::new();
+        if let Some(ip) = client_ip {
+            extras.insert("client_ip".to_string(), serde_json::json!(ip.to_string()));
+        }
+        if let Some(ua) = user_agent {
+            extras.insert("user_agent".to_string(), serde_json::json!(ua));
+        }
         let session = Session {
             resource_id: resid.to_string(),
             version: version.to_string(),
             chunks,
             sub_path: sub_path.map(|s| s.to_string()),
             cdn_records: HashMap::new(),
-            extras: serde_json::json!({}), // 历史客户端使用空extras
+            extras: serde_json::Value::Object(extras),
             created_at: chrono::Utc::now().timestamp() as u64,
             kind: crate::models::SessionKind::Direct,
             expires_at: Some(chrono::Utc::now().timestamp() as u64 + Session::DIRECT_TTL_SECONDS),
@@ -698,7 +710,7 @@ mod tests {
         let resource_id = "legacy_resource";
 
         let result = service
-            .generate_legacy_challenge(resource_id, "", None, None)
+            .generate_legacy_challenge(resource_id, "", None, None, None, None)
             .await;
         assert!(result.is_ok(), "Legacy challenge generation should succeed");
 
@@ -716,7 +728,7 @@ mod tests {
         let range = "1024-2047";
 
         let result = service
-            .generate_legacy_challenge(resource_id, "", None, Some(range))
+            .generate_legacy_challenge(resource_id, "", None, Some(range), None, None)
             .await;
         assert!(result.is_ok(), "Legacy challenge with range should succeed");
 
@@ -737,6 +749,59 @@ mod tests {
         let session = session_result.unwrap();
         assert_eq!(session.resource_id, resource_id);
         assert_eq!(session.chunks, vec![range.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_challenge_session_carries_client_ip_and_ua() {
+        let service = create_test_service().await;
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+
+        let challenge = service
+            .generate_legacy_challenge(
+                "legacy_resource",
+                "",
+                None,
+                None,
+                Some(ip),
+                Some("legacy-ua-test/1.0".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let session = service
+            .session_service
+            .get_validated_session(&challenge.get_expected())
+            .await
+            .expect("legacy session must exist");
+
+        assert_eq!(
+            session.extras.get("client_ip").and_then(|v| v.as_str()),
+            Some("203.0.113.7"),
+            "legacy session must carry client_ip for cleanup-time logging"
+        );
+        assert_eq!(
+            session.extras.get("user_agent").and_then(|v| v.as_str()),
+            Some("legacy-ua-test/1.0"),
+            "legacy session must carry user_agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_challenge_without_ip_ua_omits_extras() {
+        let service = create_test_service().await;
+
+        let challenge = service
+            .generate_legacy_challenge("legacy_resource", "", None, None, None, None)
+            .await
+            .unwrap();
+
+        let session = service
+            .session_service
+            .get_validated_session(&challenge.get_expected())
+            .await
+            .unwrap();
+        assert!(session.extras.get("client_ip").is_none());
+        assert!(session.extras.get("user_agent").is_none());
     }
 
     #[tokio::test]

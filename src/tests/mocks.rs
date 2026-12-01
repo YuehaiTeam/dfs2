@@ -322,6 +322,26 @@ impl DataStoreBackend for MockDataStore {
         Ok(Some(new_count))
     }
 
+    async fn update_session_extras(
+        &self,
+        sid: &str,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, String> {
+        let mut sessions = self.sessions.write().await;
+        let Some(session) = sessions.get_mut(sid) else {
+            return Ok(false);
+        };
+        if !session.extras.is_object() {
+            session.extras = serde_json::json!({});
+        }
+        if let Some(extras) = session.extras.as_object_mut() {
+            for (key, value) in patch {
+                extras.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(true)
+    }
+
     async fn refresh_session(&self, _sid: &str) -> Result<(), String> {
         // Mock实现中不需要实际刷新
         Ok(())
