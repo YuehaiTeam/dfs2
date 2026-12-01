@@ -244,9 +244,9 @@ pub struct MultiBandwidthUpdateBatch {
 
 // 文件数据存储实现 - 每个key对应一个文件
 pub struct FileDataStore {
-    base_path: PathBuf,
+    pub(crate) base_path: PathBuf,
     /// 串行化 `take_string` / `incr_fixed_window` 的读改写。
-    rmw_lock: tokio::sync::Mutex<()>,
+    pub(crate) rmw_lock: tokio::sync::Mutex<()>,
 }
 
 // 存储过期时间的包装结构
@@ -382,10 +382,14 @@ impl FileDataStore {
                 }
             }
             if !matched {
-                // `_Uxxxx_` 控制字符转义或普通下划线
-                if rest.len() > 7
+                // `_Uxxxx_` 控制字符转义（共 7 字节，索引 0..=6）或普通下划线。
+                // 切片前必须确认 4 位全是 ASCII 十六进制——否则 sid 含非 ASCII
+                // 字符时 `&rest[2..6]` 可能切在 UTF-8 字符中间直接 panic，
+                // 后台清理任务会因此永久中止。
+                if rest.len() >= 7
                     && rest.starts_with("_U")
-                    && rest.as_bytes().get(7) == Some(&b'_')
+                    && rest.as_bytes().get(6) == Some(&b'_')
+                    && rest.as_bytes()[2..6].iter().all(|b| b.is_ascii_hexdigit())
                     && let Ok(code) = u32::from_str_radix(&rest[2..6], 16)
                     && let Some(ch) = char::from_u32(code)
                 {
@@ -1197,5 +1201,37 @@ mod file_store_scan_tests {
             FileDataStore::desanitize_session_file_name(&sanitized2),
             special
         );
+    }
+
+    #[test]
+    fn desanitize_control_char_roundtrip() {
+        // `_Uxxxx_` 转义的控制字符必须精确往返（覆盖索引边界）
+        let with_ctrl = "ab\u{1}cd";
+        let sanitized = FileDataStore::sanitize_filename(&format!("session:{with_ctrl}"));
+        assert!(
+            sanitized.contains("_U0001_"),
+            "sanitize must emit _U0001_: {sanitized}"
+        );
+        assert_eq!(
+            FileDataStore::desanitize_session_file_name(&sanitized),
+            with_ctrl
+        );
+    }
+
+    #[test]
+    fn desanitize_non_ascii_and_fake_escape_never_panics() {
+        // 客户端可控 sid 含非 ASCII 或伪造 `_U` 前缀时不得 panic（曾致清理任务永久中止）
+        for evil in ["_U测试", "_Uzzzz", "_U00", "_U", "_U0041", "_U测A1_x"] {
+            let sanitized = FileDataStore::sanitize_filename(&format!("session:{evil}"));
+            // 不应 panic；还原结果只要求不崩溃且不含控制字符误解码
+            let _ = FileDataStore::desanitize_session_file_name(&sanitized);
+        }
+        // 直接喂入含非 ASCII 的伪造转义序列（绕过 sanitize 的对抗输入）
+        let direct = "session_COLON__U测\u{1f600}xx";
+        let out = FileDataStore::desanitize_session_file_name(direct);
+        assert!(!out.is_empty());
+        // `_U0041_` 是合法 hex 必须正常解码为 'A'
+        let legit = FileDataStore::desanitize_session_file_name("session_COLON_x_U0041_y");
+        assert_eq!(legit, "xAy");
     }
 }
