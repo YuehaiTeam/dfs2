@@ -540,7 +540,7 @@ impl SftpMiddleware {
             Err(e) if Self::is_recoverable_transport_error(&e) => {
                 warn!("SFTP: recoverable error, retrying: {e:#}");
                 self.evict_sftp(&key).await;
-                self.ssh_pool.evict_target(&key).await;
+                self.ssh_pool.evict_target(&key);
             }
             Err(e) => return Err(mw_err(format!("SFTP: {e:#}"))),
         }

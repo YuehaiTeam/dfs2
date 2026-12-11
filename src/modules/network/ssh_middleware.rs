@@ -25,7 +25,7 @@ use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use reqwest_middleware::{Middleware, Next};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
@@ -352,8 +352,60 @@ struct SshPoolState {
     creating: HashMap<PoolKey, usize>,
 }
 
+impl SshPoolState {
+    fn decrement_creating(&mut self, key: &PoolKey) {
+        if let Some(creating) = self.creating.get_mut(key) {
+            *creating = creating.saturating_sub(1);
+            if *creating == 0 {
+                self.creating.remove(key);
+            }
+        }
+    }
+}
+
+struct SshCreationGuard<'a> {
+    pool: &'a SshPoolInner,
+    key: PoolKey,
+    active: bool,
+}
+
+impl<'a> SshCreationGuard<'a> {
+    fn new(pool: &'a SshPoolInner, key: PoolKey) -> Self {
+        Self {
+            pool,
+            key,
+            active: true,
+        }
+    }
+
+    fn commit(mut self, connection: Arc<SshConnection>) {
+        self.active = false;
+        let mut state = self.pool.lock_state();
+        state.decrement_creating(&self.key);
+        state
+            .connections
+            .entry(self.key.clone())
+            .or_default()
+            .push(connection);
+        drop(state);
+        self.pool.notify.notify_waiters();
+    }
+}
+
+impl Drop for SshCreationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.pool.lock_state();
+        state.decrement_creating(&self.key);
+        drop(state);
+        self.pool.notify.notify_waiters();
+    }
+}
+
 pub(crate) struct SshPoolInner {
-    state: Mutex<SshPoolState>,
+    state: StdMutex<SshPoolState>,
     permits: Arc<Semaphore>,
     notify: Arc<Notify>,
     next_connection_id: AtomicU64,
@@ -363,7 +415,7 @@ pub(crate) struct SshPoolInner {
 impl SshPoolInner {
     pub(crate) fn new(idle_timeout: Duration) -> Arc<Self> {
         let pool = Arc::new(Self {
-            state: Mutex::new(SshPoolState::default()),
+            state: StdMutex::new(SshPoolState::default()),
             permits: Arc::new(Semaphore::new(MAX_POOL_SIZE)),
             notify: Arc::new(Notify::new()),
             next_connection_id: AtomicU64::new(1),
@@ -371,6 +423,12 @@ impl SshPoolInner {
         });
         Self::spawn_reaper(&pool);
         pool
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SshPoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn spawn_reaper(pool: &Arc<Self>) {
@@ -384,7 +442,7 @@ impl SshPoolInner {
                     let Some(pool) = weak.upgrade() else {
                         break;
                     };
-                    pool.reap().await;
+                    pool.reap();
                 }
             });
         }
@@ -403,27 +461,15 @@ impl SshPoolInner {
         });
     }
 
-    async fn reap(&self) {
-        let mut state = self.state.lock().await;
+    fn reap(&self) {
+        let mut state = self.lock_state();
         self.prune_locked(&mut state, Instant::now());
         drop(state);
         self.notify.notify_waiters();
     }
 
-    async fn finish_creation(&self, key: &PoolKey) {
-        let mut state = self.state.lock().await;
-        if let Some(creating) = state.creating.get_mut(key) {
-            *creating = creating.saturating_sub(1);
-            if *creating == 0 {
-                state.creating.remove(key);
-            }
-        }
-        drop(state);
-        self.notify.notify_waiters();
-    }
-
-    pub(crate) async fn evict_connection(&self, key: &PoolKey, connection_id: u64) {
-        let mut state = self.state.lock().await;
+    pub(crate) fn evict_connection(&self, key: &PoolKey, connection_id: u64) {
+        let mut state = self.lock_state();
         if let Some(connections) = state.connections.get_mut(key) {
             connections.retain(|connection| connection.id != connection_id);
             if connections.is_empty() {
@@ -434,8 +480,8 @@ impl SshPoolInner {
         self.notify.notify_waiters();
     }
 
-    pub(crate) async fn evict_target(&self, key: &PoolKey) {
-        let mut state = self.state.lock().await;
+    pub(crate) fn evict_target(&self, key: &PoolKey) {
+        let mut state = self.lock_state();
         state.connections.remove(key);
         drop(state);
         self.notify.notify_waiters();
@@ -530,8 +576,11 @@ impl SshMiddleware {
         let key = parts.pool_key();
         loop {
             let notified = self.inner.notify.notified();
-            let should_create = {
-                let mut state = self.inner.state.lock().await;
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let guard = {
+                let mut state = self.inner.lock_state();
                 self.inner.prune_locked(&mut state, Instant::now());
 
                 if let Some(connection) = state
@@ -558,26 +607,24 @@ impl SshMiddleware {
                 let creating = state.creating.get(&key).copied().unwrap_or(0);
                 if existing + creating < MAX_CONNECTIONS_PER_TARGET {
                     *state.creating.entry(key.clone()).or_default() += 1;
-                    true
+                    drop(state);
+                    Some(SshCreationGuard::new(&self.inner, key.clone()))
                 } else {
-                    false
+                    None
                 }
             };
 
-            if !should_create {
+            let Some(guard) = guard else {
                 notified.await;
                 continue;
-            }
-
-            let permit = match Arc::clone(&self.inner.permits).acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    self.inner.finish_creation(&key).await;
-                    return Err(mw_err("SSH connection pool is closed".to_string()));
-                }
             };
 
-            let handle = match ssh_connect(
+            let permit = Arc::clone(&self.inner.permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| mw_err("SSH connection pool is closed".to_string()))?;
+
+            let handle = ssh_connect(
                 &parts.ssh_host,
                 parts.ssh_port,
                 &parts.ssh_user,
@@ -585,17 +632,13 @@ impl SshMiddleware {
                 &parts.fingerprint,
             )
             .await
-            {
-                Ok(handle) => Arc::new(handle),
-                Err(error) => {
-                    drop(permit);
-                    self.inner.finish_creation(&key).await;
-                    return Err(mw_err(format!(
-                        "SSH connect to {} failed: {error}",
-                        parts.ssh_target()
-                    )));
-                }
-            };
+            .map(Arc::new)
+            .map_err(|error| {
+                mw_err(format!(
+                    "SSH connect to {} failed: {error}",
+                    parts.ssh_target()
+                ))
+            })?;
 
             let connection = Arc::new(SshConnection {
                 id: self
@@ -608,22 +651,7 @@ impl SshMiddleware {
                 _permit: permit,
             });
 
-            {
-                let mut state = self.inner.state.lock().await;
-                if let Some(creating) = state.creating.get_mut(&key) {
-                    *creating = creating.saturating_sub(1);
-                    if *creating == 0 {
-                        state.creating.remove(&key);
-                    }
-                }
-                state
-                    .connections
-                    .entry(key.clone())
-                    .or_default()
-                    .push(Arc::clone(&connection));
-            }
-            self.inner.notify.notify_waiters();
-
+            guard.commit(Arc::clone(&connection));
             return Ok(SshLease {
                 connection,
                 notify: Arc::clone(&self.inner.notify),
@@ -674,8 +702,7 @@ impl SshMiddleware {
         let failed_connection_id = lease.connection_id();
         drop(lease);
         self.inner
-            .evict_connection(&parts.pool_key(), failed_connection_id)
-            .await;
+            .evict_connection(&parts.pool_key(), failed_connection_id);
 
         let lease = self.get_session(parts).await?;
         let handle = lease.handle();
@@ -696,8 +723,7 @@ impl SshMiddleware {
                 let connection_id = lease.connection_id();
                 drop(lease);
                 self.inner
-                    .evict_connection(&parts.pool_key(), connection_id)
-                    .await;
+                    .evict_connection(&parts.pool_key(), connection_id);
                 return Err(mw_err(format!(
                     "SSH channel to {}:{} via {} failed after reconnect: {error}",
                     parts.internal_host,
@@ -709,8 +735,7 @@ impl SshMiddleware {
                 let connection_id = lease.connection_id();
                 drop(lease);
                 self.inner
-                    .evict_connection(&parts.pool_key(), connection_id)
-                    .await;
+                    .evict_connection(&parts.pool_key(), connection_id);
                 return Err(mw_err(format!(
                     "SSH channel to {}:{} via {} timed out after reconnect",
                     parts.internal_host,
@@ -763,7 +788,7 @@ impl SshMiddleware {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 drop(lease);
-                self.inner.evict_connection(&key, connection_id).await;
+                self.inner.evict_connection(&key, connection_id);
                 return Err(mw_err(format!(
                     "HTTP/1.1 handshake over SSH to {} failed: {error}",
                     parts.ssh_target()
@@ -771,7 +796,7 @@ impl SshMiddleware {
             }
             Err(_) => {
                 drop(lease);
-                self.inner.evict_connection(&key, connection_id).await;
+                self.inner.evict_connection(&key, connection_id);
                 return Err(mw_err(format!(
                     "HTTP/1.1 handshake timeout over SSH to {}",
                     parts.ssh_target()
@@ -812,7 +837,7 @@ impl SshMiddleware {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 drop(lease);
-                self.inner.evict_connection(&key, connection_id).await;
+                self.inner.evict_connection(&key, connection_id);
                 return Err(mw_err(format!(
                     "HTTP send over SSH to {}{} failed: {error}",
                     parts.ssh_target(),
@@ -821,7 +846,7 @@ impl SshMiddleware {
             }
             Err(_) => {
                 drop(lease);
-                self.inner.evict_connection(&key, connection_id).await;
+                self.inner.evict_connection(&key, connection_id);
                 return Err(mw_err(format!(
                     "HTTP send timeout over SSH to {}{}",
                     parts.ssh_target(),
@@ -852,7 +877,7 @@ impl SshMiddleware {
                                 }
                         }
                         Ok(Some(Err(error))) => {
-                            pool.evict_connection(&stream_key, connection_id).await;
+                            pool.evict_connection(&stream_key, connection_id);
                             Err::<(), std::io::Error>(std::io::Error::new(
                                 std::io::ErrorKind::BrokenPipe,
                                 error.to_string(),
@@ -860,7 +885,7 @@ impl SshMiddleware {
                         }
                         Ok(None) => break,
                         Err(_) => {
-                            pool.evict_connection(&stream_key, connection_id).await;
+                            pool.evict_connection(&stream_key, connection_id);
                             Err::<(), std::io::Error>(std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "SSH response body read timed out",

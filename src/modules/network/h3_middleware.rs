@@ -15,7 +15,7 @@ use reqwest_middleware::{Middleware, Next};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
 use super::ssh_middleware::mw_err;
@@ -297,8 +297,60 @@ struct H3PoolState {
     creating: HashMap<H3PoolKey, usize>,
 }
 
+impl H3PoolState {
+    fn decrement_creating(&mut self, key: &H3PoolKey) {
+        if let Some(creating) = self.creating.get_mut(key) {
+            *creating = creating.saturating_sub(1);
+            if *creating == 0 {
+                self.creating.remove(key);
+            }
+        }
+    }
+}
+
+struct H3CreationGuard<'a> {
+    pool: &'a H3PoolInner,
+    key: H3PoolKey,
+    active: bool,
+}
+
+impl<'a> H3CreationGuard<'a> {
+    fn new(pool: &'a H3PoolInner, key: H3PoolKey) -> Self {
+        Self {
+            pool,
+            key,
+            active: true,
+        }
+    }
+
+    fn commit(mut self, connection: Arc<H3Connection>) {
+        self.active = false;
+        let mut state = self.pool.lock_state();
+        state.decrement_creating(&self.key);
+        state
+            .connections
+            .entry(self.key.clone())
+            .or_default()
+            .push(connection);
+        drop(state);
+        self.pool.notify.notify_waiters();
+    }
+}
+
+impl Drop for H3CreationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.pool.lock_state();
+        state.decrement_creating(&self.key);
+        drop(state);
+        self.pool.notify.notify_waiters();
+    }
+}
+
 struct H3PoolInner {
-    state: Mutex<H3PoolState>,
+    state: StdMutex<H3PoolState>,
     permits: Arc<Semaphore>,
     notify: Arc<Notify>,
     next_connection_id: AtomicU64,
@@ -310,7 +362,7 @@ struct H3PoolInner {
 impl H3PoolInner {
     fn new(idle_timeout: Duration) -> Arc<Self> {
         let pool = Arc::new(Self {
-            state: Mutex::new(H3PoolState::default()),
+            state: StdMutex::new(H3PoolState::default()),
             permits: Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS)),
             notify: Arc::new(Notify::new()),
             next_connection_id: AtomicU64::new(1),
@@ -329,12 +381,18 @@ impl H3PoolInner {
                     let Some(pool) = weak.upgrade() else {
                         break;
                     };
-                    pool.reap().await;
+                    pool.reap();
                 }
             });
         }
 
         pool
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, H3PoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn prune_locked(&self, state: &mut H3PoolState, now: Instant) {
@@ -352,25 +410,15 @@ impl H3PoolInner {
         });
     }
 
-    async fn reap(&self) {
-        let mut state = self.state.lock().await;
+    fn reap(&self) {
+        let mut state = self.lock_state();
         self.prune_locked(&mut state, Instant::now());
         drop(state);
         self.notify.notify_waiters();
     }
 
-    async fn finish_creation(&self, key: &H3PoolKey) {
-        let mut state = self.state.lock().await;
-        if let Some(creating) = state.creating.get_mut(key) {
-            *creating = creating.saturating_sub(1);
-            if *creating == 0 {
-                state.creating.remove(key);
-            }
-        }
-    }
-
-    async fn evict_connection(&self, key: &H3PoolKey, connection_id: u64) {
-        let mut state = self.state.lock().await;
+    fn evict_connection(&self, key: &H3PoolKey, connection_id: u64) {
+        let mut state = self.lock_state();
         if let Some(connections) = state.connections.get_mut(key) {
             connections.retain(|connection| {
                 let retain = connection.id != connection_id;
@@ -393,8 +441,11 @@ impl H3PoolInner {
     ) -> Result<H3Lease, reqwest_middleware::Error> {
         loop {
             let notified = self.notify.notified();
-            let should_create = {
-                let mut state = self.state.lock().await;
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let guard = {
+                let mut state = self.lock_state();
                 self.prune_locked(&mut state, Instant::now());
 
                 if let Some(connection) = state.connections.get(key).and_then(|connections| {
@@ -420,56 +471,38 @@ impl H3PoolInner {
                 let creating = state.creating.get(key).copied().unwrap_or(0);
                 if existing + creating < MAX_CONNECTIONS_PER_TARGET {
                     *state.creating.entry(key.clone()).or_default() += 1;
-                    true
+                    drop(state);
+                    Some(H3CreationGuard::new(self, key.clone()))
                 } else {
-                    false
+                    None
                 }
             };
 
-            if !should_create {
+            let Some(guard) = guard else {
                 notified.await;
                 continue;
-            }
-
-            let permit = match Arc::clone(&self.permits).acquire_owned().await {
-                Ok(permit) => permit,
-                Err(error) => {
-                    self.finish_creation(key).await;
-                    return Err(mw_err(format!("H3 connection pool closed: {error}")));
-                }
             };
 
-            let created = create_connection(
+            let permit = Arc::clone(&self.permits)
+                .acquire_owned()
+                .await
+                .map_err(|error| mw_err(format!("H3 connection pool closed: {error}")))?;
+
+            let connection = create_connection(
                 self.next_connection_id.fetch_add(1, Ordering::Relaxed),
                 key,
                 permit,
                 self.idle_timeout,
                 self,
             )
-            .await;
-            self.finish_creation(key).await;
+            .await?;
 
-            match created {
-                Ok(connection) => {
-                    connection.active_streams.store(1, Ordering::Release);
-                    let mut state = self.state.lock().await;
-                    state
-                        .connections
-                        .entry(key.clone())
-                        .or_default()
-                        .push(Arc::clone(&connection));
-                    drop(state);
-                    self.notify.notify_waiters();
-                    return Ok(H3Lease {
-                        connection,
-                        notify: Arc::clone(&self.notify),
-                    });
-                }
-                Err(error) => {
-                    self.notify.notify_waiters();
-                    return Err(error);
-                }
-            }
+            connection.active_streams.store(1, Ordering::Release);
+            guard.commit(Arc::clone(&connection));
+            return Ok(H3Lease {
+                connection,
+                notify: Arc::clone(&self.notify),
+            });
         }
     }
 
@@ -709,12 +742,12 @@ impl H3Middleware {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
                     drop(lease);
-                    self.pool.evict_connection(&key, connection_id).await;
+                    self.pool.evict_connection(&key, connection_id);
                     return Err(mw_err(format!("failed to send H3 request: {error}")));
                 }
                 Err(_) => {
                     drop(lease);
-                    self.pool.evict_connection(&key, connection_id).await;
+                    self.pool.evict_connection(&key, connection_id);
                     return Err(mw_err("H3 request send timed out".to_string()));
                 }
             };
@@ -724,12 +757,12 @@ impl H3Middleware {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     drop(lease);
-                    self.pool.evict_connection(&key, connection_id).await;
+                    self.pool.evict_connection(&key, connection_id);
                     return Err(mw_err(format!("failed to send H3 request body: {error}")));
                 }
                 Err(_) => {
                     drop(lease);
-                    self.pool.evict_connection(&key, connection_id).await;
+                    self.pool.evict_connection(&key, connection_id);
                     return Err(mw_err("H3 request body send timed out".to_string()));
                 }
             }
@@ -738,12 +771,12 @@ impl H3Middleware {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 drop(lease);
-                self.pool.evict_connection(&key, connection_id).await;
+                self.pool.evict_connection(&key, connection_id);
                 return Err(mw_err(format!("failed to finish H3 request: {error}")));
             }
             Err(_) => {
                 drop(lease);
-                self.pool.evict_connection(&key, connection_id).await;
+                self.pool.evict_connection(&key, connection_id);
                 return Err(mw_err("H3 request finish timed out".to_string()));
             }
         }
@@ -752,12 +785,12 @@ impl H3Middleware {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 drop(lease);
-                self.pool.evict_connection(&key, connection_id).await;
+                self.pool.evict_connection(&key, connection_id);
                 return Err(mw_err(format!("failed to receive H3 response: {error}")));
             }
             Err(_) => {
                 drop(lease);
-                self.pool.evict_connection(&key, connection_id).await;
+                self.pool.evict_connection(&key, connection_id);
                 return Err(mw_err("H3 response headers timed out".to_string()));
             }
         };
@@ -779,14 +812,14 @@ impl H3Middleware {
                         }
                         Ok(Ok(None)) => break,
                         Ok(Err(error)) => {
-                            pool.evict_connection(&stream_key, connection_id).await;
+                            pool.evict_connection(&stream_key, connection_id);
                             Err::<(), std::io::Error>(std::io::Error::new(
                                 std::io::ErrorKind::BrokenPipe,
                                 error.to_string(),
                             ))?;
                         }
                         Err(_) => {
-                            pool.evict_connection(&stream_key, connection_id).await;
+                            pool.evict_connection(&stream_key, connection_id);
                             Err::<(), std::io::Error>(std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "H3 response body read timed out",
